@@ -4,7 +4,7 @@ from pathlib import Path
 from anthropic import Anthropic
 from dotenv import load_dotenv
 
-from tools import TOOLS, run_bash
+from tools import TOOLS, TOOL_HANDLERS
 
 
 MODEL = "deepseek-flash"
@@ -13,7 +13,7 @@ SHELL = "cmd.exe" if os.name == "nt" else "/bin/sh"
 
 SYSTEM = (
     f"你是一个编程助手，当前工作目录是 {Path.cwd()}。\n"
-    f"需要查看项目文件或执行命令时，调用 bash 工具，使用 {SHELL} 的语法。\n"
+    f"根据任务选择合适的工具。有对应的文件工具时，优先使用文件工具。使用 {SHELL} 的语法。\n"
     "根据工具返回的结果，用中文回答用户。命令执行失败时，说明实际错误。"
 )
 
@@ -34,7 +34,10 @@ def create_client() -> Anthropic:
 
 # 根据对话历史调用模型，执行它请求的工具，直到这一轮没有工具请求。
 def agent_loop(messages: list, client: Anthropic) -> None:
+    round_number = 0
     while True:
+        round_number +=1
+        print(f"第{round_number}轮：")
         response = client.messages.create(
             model=MODEL,
             system=SYSTEM,
@@ -44,15 +47,27 @@ def agent_loop(messages: list, client: Anthropic) -> None:
         )
         messages.append({"role": "assistant", "content": response.content})
 
-        tool_calls = [
-            block for block in response.content if block.type == "tool_use"
-        ]
+        tool_calls = []
+
+        for block in response.content:
+            if block.type == "tool_use":
+                tool_calls.append(block)    
+
         if not tool_calls:
             return
 
         results = []
         for block in tool_calls:
-            output = run_bash(block.input["command"])
+            print(f"调用工具{block.name}")
+            handler = TOOL_HANDLERS.get(block.name)
+
+            if handler is None:
+                output = f"未知工具：{block.name}"
+            else:
+                output = handler(**block.input)
+
+            print(f"工具结果{str(output)[:20]}")
+
             results.append({
                 "type": "tool_result",
                 "tool_use_id": block.id,
