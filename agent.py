@@ -5,6 +5,7 @@ from anthropic import Anthropic
 from dotenv import load_dotenv
 
 from tools import TOOLS, TOOL_HANDLERS
+from permission import check_permission
 
 
 MODEL = "deepseek-flash"
@@ -59,6 +60,16 @@ def agent_loop(messages: list, client: Anthropic) -> None:
         results = []
         for block in tool_calls:
             print(f"调用工具{block.name}")
+
+            allowed = check_permission(block)
+            if not allowed:
+                results.append({
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "content": "权限检查未通过，工具未执行。",
+                })
+                continue
+
             handler = TOOL_HANDLERS.get(block.name)
 
             if handler is None:

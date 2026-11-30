@@ -97,18 +97,11 @@ def run_bash(command: str) -> str:
 #把 Agent 启动时所在的目录存到 WORKDIR，作为文件工具的起点和路径检查范围
 WORKDIR = Path.cwd().resolve()
 
-# 把工具收到的路径解析为绝对路径，并检查它是否在项目目录内。
-def safe_path(path: str) -> Path:
-    file_path = (WORKDIR / path).resolve()
-    if not file_path.is_relative_to(WORKDIR):
-        raise ValueError(f"路径超出了项目目录：{path}")
-    return file_path
-
-
 # 读取项目内的 UTF-8 文本文件，按需返回前几行和剩余行数。
 def run_read(path: str, limit: int | None = None) -> str:
     try:
-        content = safe_path(path).read_text(encoding="utf-8")
+        file_path = (WORKDIR / path).resolve()
+        content = file_path.read_text(encoding="utf-8")
 
         if limit is None or limit <= 0:
             return content
@@ -127,7 +120,7 @@ def run_read(path: str, limit: int | None = None) -> str:
 # 在项目目录内创建或覆盖 UTF-8 文本文件，返回写入结果。
 def run_write(path: str, content: str) -> str:
     try:
-        file_path = safe_path(path)
+        file_path = (WORKDIR / path).resolve()
         file_path.parent.mkdir(parents=True, exist_ok=True)
         written = file_path.write_text(content, encoding="utf-8")
         return f"已向 {path} 写入 {written} 个字符。"
@@ -140,7 +133,7 @@ def run_edit(path: str, old_text: str, new_text: str) -> str:
         return "修改失败：要查找的原文不能为空。"
 
     try:
-        file_path = safe_path(path)
+        file_path = (WORKDIR / path).resolve()
         content = file_path.read_text(encoding="utf-8")
 
         if old_text not in content:
