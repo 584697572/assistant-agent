@@ -4,7 +4,7 @@ from pathlib import Path
 from anthropic import Anthropic
 from dotenv import load_dotenv
 
-from tools import TOOLS, TOOL_HANDLERS
+from tools import SKILL_LOADER, TOOLS, TOOL_HANDLERS
 from hooks import trigger_hooks
 
 from subagent import TASK_TOOL, run_subagent
@@ -19,6 +19,8 @@ SYSTEM = (
     f"根据任务选择合适的工具。有对应的文件工具时，优先使用文件工具。使用 {SHELL} 的语法。\n"
     "开始多步骤任务前，先用 todo_write 列出计划，并在执行过程中更新待办状态。\n"
     "遇到可以独立处理的调研或子任务时，使用 task 委派，并在 prompt 中写清目标。\n"
+    f"\n\n可用技能：\n{SKILL_LOADER.catalog()}\n\n"
+    "如果当前任务适用某个技能，先调用 load_skill 获取完整说明，再按说明执行。"
     "根据工具返回的结果，用中文回答用户。命令执行失败时，说明实际错误。"
 )
 

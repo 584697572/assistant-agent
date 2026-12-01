@@ -2,6 +2,7 @@ import subprocess
 from glob import glob
 from pathlib import Path
 from todo import TodoManager
+from skill_loader import SkillLoader
 
 TOOLS = [
     {
@@ -73,30 +74,44 @@ TOOLS = [
         },
     }, 
     {
-    "name": "todo_write",
-    "description": "创建或更新当前会话的待办计划。每次提交完整列表。",
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "todos": {
-                "type": "array",
-                "maxItems": 20,
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "content": {"type": "string", "minLength": 1},
-                        "status": {
-                            "type": "string",
-                            "enum": ["pending", "in_progress", "completed"],
+        "name": "todo_write",
+        "description": "创建或更新当前会话的待办计划。每次提交完整列表。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "todos": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "content": {"type": "string", "minLength": 1},
+                            "status": {
+                                "type": "string",
+                                "enum": ["pending", "in_progress", "completed"],
+                            },
                         },
+                        "required": ["content", "status"],
                     },
-                    "required": ["content", "status"],
                 },
             },
+            "required": ["todos"],
         },
-        "required": ["todos"],
-    },
-},  
+    }, 
+    {
+        "name": "load_skill",
+        "description": "按技能名称加载对应 SKILL.md 的完整内容。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "要加载的技能名称，例如 code-review。",
+                },
+            },
+            "required": ["name"],
+        },
+    }, 
 ]
 
 
@@ -202,6 +217,9 @@ def run_todo_write(todos: list | str) -> str:
     print(f"\n当前待办\n{output}")
     return output
 
+SKILLS_DIR = WORKDIR / "skills"
+SKILL_LOADER = SkillLoader(SKILLS_DIR)
+
 TOOL_HANDLERS = {
     "bash": run_bash,
     "read_file": run_read,
@@ -209,4 +227,5 @@ TOOL_HANDLERS = {
     "edit_file": run_edit,
     "glob": run_glob,
     "todo_write": run_todo_write,
+    "load_skill": SKILL_LOADER.load,
 }
