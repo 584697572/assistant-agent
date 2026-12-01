@@ -5,7 +5,7 @@ from anthropic import Anthropic
 from dotenv import load_dotenv
 
 from tools import TOOLS, TOOL_HANDLERS
-from permission import check_permission
+from hooks import trigger_hooks
 
 
 MODEL = "deepseek-flash"
@@ -55,18 +55,23 @@ def agent_loop(messages: list, client: Anthropic) -> None:
                 tool_calls.append(block)    
 
         if not tool_calls:
+            follow_up = trigger_hooks("Stop", messages)
+
+            if follow_up:
+                messages.append({"role": "user", "content": follow_up})
+                continue
+
             return
 
         results = []
         for block in tool_calls:
-            print(f"调用工具{block.name}")
+            blocked = trigger_hooks("PreToolUse", block)
 
-            allowed = check_permission(block)
-            if not allowed:
+            if blocked:
                 results.append({
                     "type": "tool_result",
                     "tool_use_id": block.id,
-                    "content": "权限检查未通过，工具未执行。",
+                    "content": str(blocked),
                 })
                 continue
 
@@ -76,6 +81,8 @@ def agent_loop(messages: list, client: Anthropic) -> None:
                 output = f"未知工具：{block.name}"
             else:
                 output = handler(**block.input)
+
+            trigger_hooks("PostToolUse", block, output)
 
             print(f"工具结果{str(output)[:20]}")
 

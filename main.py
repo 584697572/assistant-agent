@@ -1,5 +1,7 @@
 from agent import agent_loop, create_client
 
+from hooks import trigger_hooks
+
 
 # 启动终端交互，保存本次对话历史，并把每个问题交给 Agent 处理。
 def main() -> None:
@@ -21,6 +23,7 @@ def main() -> None:
         if not question:
             continue
 
+        trigger_hooks("UserPromptSubmit", question)
         messages.append({"role": "user", "content": question})
         agent_loop(messages, client)
 
