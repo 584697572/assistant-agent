@@ -37,7 +37,7 @@ def permission_hook(block) -> str | None:
 def log_hook(block) -> None:
     values = list(block.input.values())
     preview = str(values[:2])[:60]
-    print(f"[钩子] {block.name}({preview})")
+    print(f"[钩子] {block.name}参数:({preview})")
     return None
 
 # 检查工具输出的长度，超过 10 万个字符时打印提醒。

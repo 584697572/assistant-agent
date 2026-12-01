@@ -1,6 +1,7 @@
 import subprocess
 from glob import glob
 from pathlib import Path
+from todo import TodoManager
 
 TOOLS = [
     {
@@ -70,7 +71,32 @@ TOOLS = [
             },
             "required": ["pattern"],
         },
-    },   
+    }, 
+    {
+    "name": "todo_write",
+    "description": "创建或更新当前会话的待办计划。每次提交完整列表。",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "todos": {
+                "type": "array",
+                "maxItems": 20,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": "string", "minLength": 1},
+                        "status": {
+                            "type": "string",
+                            "enum": ["pending", "in_progress", "completed"],
+                        },
+                    },
+                    "required": ["content", "status"],
+                },
+            },
+        },
+        "required": ["todos"],
+    },
+},  
 ]
 
 
@@ -164,10 +190,23 @@ def run_glob(pattern: str) -> str:
     except Exception as error:
         return f"查找路径失败：{error}"
 
+TODO = TodoManager()
+
+# 更新待办列表，在终端打印进度，并把同一份进度返回给模型。
+def run_todo_write(todos: list | str) -> str:
+    try:
+        output = TODO.update(todos)
+    except ValueError as error:
+        return f"更新待办失败：{error}"
+
+    print(f"\n当前待办\n{output}")
+    return output
+
 TOOL_HANDLERS = {
     "bash": run_bash,
     "read_file": run_read,
     "write_file": run_write,
     "edit_file": run_edit,
     "glob": run_glob,
+    "todo_write": run_todo_write,
 }
