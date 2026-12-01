@@ -24,6 +24,25 @@ def trigger_hooks(event: str, *args):
 
     return None
 
+# 检查权限、执行指定工具，并触发工具执行后的钩子。
+def execute_tool(block, handlers: dict) -> str:
+    blocked = trigger_hooks("PreToolUse", block)
+    if blocked:
+        return str(blocked)
+
+    handler = handlers.get(block.name)
+
+    try:
+        if handler is None:
+            output = f"未知工具：{block.name}"
+        else:
+            output = handler(**block.input)
+    except Exception as error:
+        output = f"工具执行失败：{error}"
+
+    trigger_hooks("PostToolUse", block, output)
+    return str(output)
+
 # 调用 s03 的权限检查，允许时返回 None，拒绝时返回提示文字。
 def permission_hook(block) -> str | None:
     allowed = check_permission(block)
@@ -37,7 +56,7 @@ def permission_hook(block) -> str | None:
 def log_hook(block) -> None:
     values = list(block.input.values())
     preview = str(values[:2])[:60]
-    print(f"[钩子] {block.name}参数:({preview})")
+    print(f"[钩子] 工具:{block.name}参数:({preview})")
     return None
 
 # 检查工具输出的长度，超过 10 万个字符时打印提醒。
