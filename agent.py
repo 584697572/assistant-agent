@@ -4,13 +4,19 @@ from pathlib import Path
 from anthropic import Anthropic
 from dotenv import load_dotenv
 
-from tools import SKILL_LOADER, TOOLS, TOOL_HANDLERS
 from hooks import trigger_hooks
 
 from subagent import TASK_TOOL, run_subagent
 
+from context_compactor import ContextCompactor
+from tools import SKILL_LOADER, TOOLS, TOOL_HANDLERS, WORKDIR
+
 
 MODEL = "deepseek-flash"
+
+TRANSCRIPT_DIR = WORKDIR / ".transcripts"
+TOOL_RESULTS_DIR = WORKDIR / ".task_outputs" / "tool-results"
+MAX_REACTIVE_RETRIES = 1  # 同一次模型请求因输入过长失败时，最多压缩并重试一次。
 
 SHELL = "cmd.exe" if os.name == "nt" else "/bin/sh"
 
@@ -41,7 +47,10 @@ def create_client() -> Anthropic:
 
 
 # 根据对话历史调用模型，执行它请求的工具，直到这一轮没有工具请求。
-def agent_loop(messages: list, client: Anthropic) -> None:
+def agent_loop(messages: list, client: Anthropic, active_request: str) -> None:
+    compactor = ContextCompactor(
+        client, MODEL, TRANSCRIPT_DIR, TOOL_RESULTS_DIR
+    )
 
     # 把主 Agent 收到的子任务交给子 Agent，复用当前客户端和模型。
     def run_task(prompt: str) -> str:
@@ -54,17 +63,40 @@ def agent_loop(messages: list, client: Anthropic) -> None:
 
     round_number = 0
     rounds_since_todo = 0
+    reactive_retries = 0
 
     while True:
+
         round_number +=1
         print(f"----------第{round_number}轮----------")
-        response = client.messages.create(
-            model=MODEL,
-            system=SYSTEM,
-            messages=messages,
-            tools=parent_tools,
-            max_tokens=8000,
-        )
+        messages[:] = compactor.prepare(messages, active_request)
+        try:
+            response = client.messages.create(
+                model=MODEL,
+                system=SYSTEM,
+                messages=messages,
+                tools=parent_tools,
+                max_tokens=8000,
+            )
+            reactive_retries = 0
+
+        except Exception as error:
+            error_text = str(error).lower()
+            too_long = (
+                "prompt_too_long" in error_text
+                or "prompt is too long" in error_text
+                or "too many tokens" in error_text
+            )
+
+            if too_long and reactive_retries < MAX_REACTIVE_RETRIES:
+                print("[输入过长，压缩历史后重试]")
+                messages[:] = compactor.reactive_compact(
+                    messages, active_request
+                )
+                reactive_retries += 1
+                continue
+
+            raise
         messages.append({"role": "assistant", "content": response.content})
 
         tool_calls = []
@@ -84,7 +116,19 @@ def agent_loop(messages: list, client: Anthropic) -> None:
 
         results = []
         used_todo = False
+        compact_requested = False
+
         for block in tool_calls:
+
+            if block.name == "compact":
+                compact_requested = True
+                results.append({
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "content": "已记录压缩请求，本批工具执行完后压缩历史。",
+                })
+                continue
+
             blocked = trigger_hooks("PreToolUse", block)
 
             if blocked:
@@ -128,3 +172,6 @@ def agent_loop(messages: list, client: Anthropic) -> None:
             rounds_since_todo = 0
 
         messages.append({"role": "user", "content": results})
+
+        if compact_requested:
+            messages[:] = compactor.compact_history(messages, active_request)

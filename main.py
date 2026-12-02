@@ -25,7 +25,7 @@ def main() -> None:
 
         trigger_hooks("UserPromptSubmit", question)
         messages.append({"role": "user", "content": question})
-        agent_loop(messages, client)
+        agent_loop(messages, client,question)
 
         for block in messages[-1]["content"]:
             if block.type == "text":

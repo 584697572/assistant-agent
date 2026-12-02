@@ -4,6 +4,7 @@ from pathlib import Path
 from todo import TodoManager
 from skill_loader import SkillLoader
 
+
 TOOLS = [
     {
         "name": "bash",
@@ -112,6 +113,14 @@ TOOLS = [
             "required": ["name"],
         },
     }, 
+    {
+        "name": "compact",
+        "description": "将较早的对话总结为摘要，释放上下文空间。",
+        "input_schema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
 ]
 
 
