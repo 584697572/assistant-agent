@@ -11,6 +11,8 @@ from subagent import TASK_TOOL, run_subagent
 from context_compactor import ContextCompactor
 from tools import SKILL_LOADER, TOOLS, TOOL_HANDLERS, WORKDIR
 
+from memory import build_system, consolidate_memories, extract_memories, load_memories
+
 
 MODEL = "deepseek-flash"
 
@@ -65,6 +67,9 @@ def agent_loop(messages: list, client: Anthropic, active_request: str) -> None:
     rounds_since_todo = 0
     reactive_retries = 0
 
+    relevant_memories = load_memories(messages, client, MODEL)
+    system_prompt = build_system(SYSTEM, relevant_memories)
+
     while True:
 
         round_number +=1
@@ -73,7 +78,7 @@ def agent_loop(messages: list, client: Anthropic, active_request: str) -> None:
         try:
             response = client.messages.create(
                 model=MODEL,
-                system=SYSTEM,
+                system=system_prompt,
                 messages=messages,
                 tools=parent_tools,
                 max_tokens=8000,
@@ -112,6 +117,9 @@ def agent_loop(messages: list, client: Anthropic, active_request: str) -> None:
                 messages.append({"role": "user", "content": follow_up})
                 continue
 
+            stored = extract_memories(messages, client, MODEL)
+            if stored > 0:
+                consolidate_memories(client, MODEL)
             return
 
         results = []
