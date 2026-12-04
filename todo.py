@@ -1,5 +1,6 @@
 import ast   # Python 标准库，在这里用来解析写成字符串的 Python 列表。
 import json  # Python 标准库，在这里用来把 JSON 字符串解析成 Python 数据。
+from task_store import TASK_ID_PATTERN, TaskStore
 
 
 class TodoManager:

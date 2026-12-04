@@ -25,7 +25,11 @@ SHELL = "cmd.exe" if os.name == "nt" else "/bin/sh"
 SYSTEM = (
     f"你是一个编程助手，当前工作目录是 {Path.cwd()}。\n"
     f"根据任务选择合适的工具。有对应的文件工具时，优先使用文件工具。使用 {SHELL} 的语法。\n"
-    "开始多步骤任务前，先用 todo_write 列出计划，并在执行过程中更新待办状态。\n"
+    "普通多步骤任务用 todo_write 记录计划和进度。\n"
+    "需要记录前置依赖或跨会话保留进度时，用任务工具管理。\n"
+    "新建任务计划时，先用 create_task 创建任务，再用返回的真实 ID 调用 update_task 添加依赖。\n"
+    "开始执行前用 claim_task 认领，完成后用 complete_task 更新状态。\n"
+    "继续已有任务时，先用 list_tasks 查看状态，需要详情时用 get_task。\n"
     "遇到可以独立处理的调研或子任务时，使用 task 委派，并在 prompt 中写清目标。\n"
     f"\n\n可用技能：\n{SKILL_LOADER.catalog()}\n\n"
     "如果当前任务适用某个技能，先调用 load_skill 获取完整说明，再按说明执行。"
@@ -175,7 +179,7 @@ def agent_loop(messages: list, client: Anthropic, active_request: str) -> None:
         if rounds_since_todo >= 3:
             results.append({
                 "type": "text",
-                "text": "<reminder>请更新待办列表。</reminder>",
+                "text": "<reminder>请检查当前任务的进度，并用当前采用的待办或任务工具更新状态。</reminder>",
             })
             rounds_since_todo = 0
 

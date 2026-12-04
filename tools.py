@@ -4,6 +4,11 @@ from pathlib import Path
 from todo import TodoManager
 from skill_loader import SkillLoader
 
+from task_store import TASK_ID_PATTERN,TaskStore
+
+import json  # Python 标准库，用来把任务字典转换成 JSON 字符串。
+from dataclasses import asdict  # Python 标准库函数，用来把 Task 实例转成字典。
+
 
 TOOLS = [
     {
@@ -121,6 +126,83 @@ TOOLS = [
             "properties": {},
         },
     },
+    {
+        "name": "create_task",
+        "description": "创建一条任务，并返回生成的任务 ID。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "subject": {"type": "string"},
+                "description": {"type": "string"},
+            },
+            "required": ["subject"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "update_task",
+        "description": "用已创建任务的 ID，为一条任务添加前置依赖。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "pattern": TASK_ID_PATTERN.pattern,
+                },
+                "addBlockedBy": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "pattern": TASK_ID_PATTERN.pattern,
+                    },
+                    "minItems": 1,
+                },
+            },
+            "required": ["task_id", "addBlockedBy"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_tasks",
+        "description": "列出所有任务的 ID、标题、状态、负责人和前置依赖。",
+        "input_schema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "get_task",
+        "description": "根据任务 ID 查看完整的任务信息。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "claim_task",
+        "description": "认领一条尚未开始且前置依赖已完成的任务。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "complete_task",
+        "description": "将当前 Agent 已认领的任务标记为完成。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+            },
+            "required": ["task_id"],
+        },
+    },
 ]
 
 
@@ -229,6 +311,70 @@ def run_todo_write(todos: list | str) -> str:
 SKILLS_DIR = WORKDIR / "skills"
 SKILL_LOADER = SkillLoader(SKILLS_DIR)
 
+
+# 创建任务，并把新任务的 ID 和标题返回给模型。
+def run_create_task(subject: str, description: str = "") -> str:
+    task = TASKS.create(subject, description)
+    print(f"[创建任务] {task.subject}")
+    return f"已创建任务 {task.id}：{task.subject}"
+
+
+# 为任务添加前置依赖，并返回更新后的依赖列表。
+def run_update_task(task_id: str, addBlockedBy: list[str]) -> str:
+    task = TASKS.update_dependencies(task_id, addBlockedBy)
+    dependencies = ", ".join(task.blockedBy) or "（无）"
+    print(f"[更新依赖] {task.subject}，前置任务：{dependencies}")
+    return f"已更新任务 {task.id}，前置任务：{dependencies}"
+
+
+# 读取所有任务，为每条任务生成一行摘要。
+def run_list_tasks() -> str:
+    tasks = TASKS.list_tasks()
+    if not tasks:
+        return "当前没有任务，可以用 create_task 创建。"
+
+    markers = {
+        "pending": "[ ]",
+        "in_progress": "[>]",
+        "completed": "[x]",
+    }
+
+    lines = []
+    for task in tasks:
+        marker = markers.get(task.status, "[?]")
+        line = f"{marker} {task.id}：{task.subject} [{task.status}]"
+
+        if task.owner:
+            line += f" [负责人：{task.owner}]"
+
+        if task.blockedBy:
+            dependencies = ", ".join(task.blockedBy)
+            line += f" [前置任务：{dependencies}]"
+
+        lines.append(line)
+
+    return "\n".join(lines)
+
+
+# 根据任务 ID 读取任务，并把完整信息作为 JSON 字符串返回。
+def run_get_task(task_id: str) -> str:
+    task = TASKS.load(task_id)
+    return json.dumps(asdict(task), ensure_ascii=False, indent=2)
+
+
+# 以当前 Agent 的名义认领指定任务。
+def run_claim_task(task_id: str) -> str:
+    return TASKS.claim_task(task_id, owner="agent")
+
+
+# 以当前 Agent 的名义完成已认领的任务。
+def run_complete_task(task_id: str) -> str:
+    return TASKS.complete_task(task_id, owner="agent")
+
+
+TASKS_DIR = WORKDIR / ".tasks"
+TASKS = TaskStore(TASKS_DIR, WORKDIR)
+
 TOOL_HANDLERS = {
     "bash": run_bash,
     "read_file": run_read,
@@ -237,4 +383,10 @@ TOOL_HANDLERS = {
     "glob": run_glob,
     "todo_write": run_todo_write,
     "load_skill": SKILL_LOADER.load,
+    "create_task": run_create_task,
+    "update_task": run_update_task,
+    "list_tasks": run_list_tasks,
+    "get_task": run_get_task,
+    "claim_task": run_claim_task,
+    "complete_task": run_complete_task,
 }
