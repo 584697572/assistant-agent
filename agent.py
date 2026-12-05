@@ -9,9 +9,11 @@ from hooks import trigger_hooks
 from subagent import TASK_TOOL, run_subagent
 
 from context_compactor import ContextCompactor
-from tools import SKILL_LOADER, TOOLS, TOOL_HANDLERS, WORKDIR
+from background import BackgroundManager, inject_background_results, should_run_background
+from tools import SKILL_LOADER, TOOLS, TOOL_HANDLERS, WORKDIR, run_bash_command
 
 from memory import build_system, consolidate_memories, extract_memories, load_memories
+
 
 
 MODEL = "deepseek-flash"
@@ -22,9 +24,12 @@ MAX_REACTIVE_RETRIES = 1  # 同一次模型请求因输入过长失败时，最�
 
 SHELL = "cmd.exe" if os.name == "nt" else "/bin/sh"
 
+BACKGROUND = BackgroundManager(run_bash_command)
+
 SYSTEM = (
     f"你是一个编程助手，当前工作目录是 {Path.cwd()}。\n"
     f"根据任务选择合适的工具。有对应的文件工具时，优先使用文件工具。使用 {SHELL} 的语法。\n"
+        "只有后续操作无需立即等待结果时，才将 bash 的 run_in_background 设为 true。\n"
     "普通多步骤任务用 todo_write 记录计划和进度。\n"
     "需要记录前置依赖或跨会话保留进度时，用任务工具管理。\n"
     "新建任务计划时，先用 create_task 创建任务，再用返回的真实 ID 调用 update_task 添加依赖。\n"
@@ -79,6 +84,7 @@ def agent_loop(messages: list, client: Anthropic, active_request: str) -> None:
         round_number +=1
         print(f"----------第{round_number}轮----------")
         messages[:] = compactor.prepare(messages, active_request)
+        inject_background_results(messages, BACKGROUND)
         try:
             response = client.messages.create(
                 model=MODEL,
@@ -154,7 +160,10 @@ def agent_loop(messages: list, client: Anthropic, active_request: str) -> None:
             handler = parent_handlers.get(block.name)
 
             try:
-                if handler is None:
+                if should_run_background(block.name, block.input):
+                    task_id = BACKGROUND.start(block)
+                    output = f"后台任务 {task_id} 已启动，结果会在之后的轮次通知。"
+                elif handler is None:
                     output = f"未知工具：{block.name}"
                 else:
                     output = handler(**block.input)

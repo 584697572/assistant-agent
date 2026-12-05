@@ -9,6 +9,12 @@ from task_store import TASK_ID_PATTERN,TaskStore
 import json  # Python 标准库，用来把任务字典转换成 JSON 字符串。
 from dataclasses import asdict  # Python 标准库函数，用来把 Task 实例转成字典。
 
+import os  # Python 标准库，用来区分 Windows 和 POSIX，并向进程组发信号。
+import signal  # Python 标准库，提供终止进程用的信号。
+import time  # Python 标准库，用来在发送终止信号后短暂等待。
+
+import atexit  # Python 标准库，用来登记程序正常退出时执行的函数。
+import threading  # Python 标准库，用锁保护主线程和后台线程共用的数据。
 
 TOOLS = [
     {
@@ -20,7 +26,11 @@ TOOLS = [
                 "command": {
                     "type": "string",
                     "description": "要执行的 Shell 命令。",
-                }
+                },
+                "run_in_background": {
+                    "type": "boolean",
+                    "description": "主 Agent 可以设为 true 在后台运行。默认同步执行。",
+                },
             },
             "required": ["command"],
         },
@@ -206,25 +216,102 @@ TOOLS = [
 ]
 
 
-# 接收一条 Shell 命令，执行后返回退出码和输出；超时或启动失败时返回错误信息。
-def run_bash(command: str) -> str:
+# 停止这次命令启动的 Shell，POSIX 上清理它所在的进程组。
+def _stop_process_group(process: subprocess.Popen) -> None:
+    if os.name == "nt":
+        for stop in (process.terminate, process.kill):
+            if process.poll() is not None:
+                return
+            try:
+                stop()
+                process.wait(timeout=0.05)
+                return
+            except subprocess.TimeoutExpired:
+                continue
+            except OSError:
+                return
+        return
+
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, sig)
+        except OSError:
+            return
+        time.sleep(0.05)
+
+
+_shell_processes: set[subprocess.Popen] = set()
+_shell_process_lock = threading.RLock()
+
+
+
+# 清理退出时仍登记在集合里的 Shell 进程。
+def _stop_all_shell_processes() -> None:
+    with _shell_process_lock:
+        processes = list(_shell_processes)
+
+    for process in processes:
+        _stop_process_group(process)
+
+
+# 收到 SIGTERM 时清理进程，然后结束 Agent。
+def _handle_termination_signal(signum: int, _frame) -> None:
+    _stop_all_shell_processes()
+    raise SystemExit(128 + signum)
+
+
+atexit.register(_stop_all_shell_processes)
+signal.signal(signal.SIGTERM, _handle_termination_signal)
+
+# 启动 Shell，读取输出，并在退出前清理这次命令的进程。
+def run_bash_command(command: str) -> tuple[str, int | None]:
+    process = None
+
     try:
-        result = subprocess.run(
+        options = {} if os.name == "nt" else {"start_new_session": True}
+        process = subprocess.Popen(
             command,
             shell=True,
+            cwd=WORKDIR,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             errors="replace",
-            timeout=120,
+            **options,
         )
-    except subprocess.TimeoutExpired:
-        return "命令执行超时，最长允许执行 120 秒。"
-    except OSError as error:
-        return f"命令启动失败：{error}"
 
-    output = result.stdout.strip()[:50000] or "（无输出）"
-    return f"退出码：{result.returncode}\n{output}"
+        with _shell_process_lock:
+            _shell_processes.add(process)        
+
+        stdout, _ = process.communicate(timeout=120)
+        output = stdout.strip()[:50000] or "（无输出）"
+        return f"退出码：{process.returncode}\n{output}", process.returncode
+
+    except subprocess.TimeoutExpired:
+        return "命令执行超时，最长允许执行 120 秒。", None
+    except OSError as error:
+        return f"命令启动失败：{error}", None
+
+    finally:
+        if process is not None:
+            _stop_process_group(process)
+            try:
+                process.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                pass
+            with _shell_process_lock:
+                _shell_processes.discard(process) 
+
+          
+
+
+# 同步执行 Bash，并把结果文字返回给模型。
+def run_bash(command: str, run_in_background: bool = False) -> str:
+    if run_in_background:
+        return "后台执行由主 Agent 调度。请省略 run_in_background，或将它设为 false。"
+
+    output, _ = run_bash_command(command)
+    return output
 
 #把 Agent 启动时所在的目录存到 WORKDIR，作为文件工具的起点和路径检查范围
 WORKDIR = Path.cwd().resolve()
