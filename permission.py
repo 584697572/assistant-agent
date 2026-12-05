@@ -1,7 +1,7 @@
 import re
 
 from tools import WORKDIR
-
+import threading  # 判断当前权限检查发生在哪个线程。
 
 DENY_LIST = [
     "rm -rf /",   # 从根目录开始递归删除。
@@ -92,6 +92,9 @@ def check_permission(block) -> bool:
 
 # 显示工具、参数和确认理由，用户输入 y 或 yes 时放行。
 def ask_user(tool_name: str, args: dict, reason: str) -> bool:
+    if threading.current_thread() is not threading.main_thread():
+        print(f"[权限] 后台任务无法请求交互确认，已拒绝 {tool_name}：{reason}")
+        return False
     print(f"\n需要确认：{reason}")
     print(f"工具：{tool_name}")
     print(f"参数：{args}")

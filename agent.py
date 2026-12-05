@@ -14,6 +14,7 @@ from tools import SKILL_LOADER, TOOLS, TOOL_HANDLERS, WORKDIR, run_bash_command
 
 from memory import build_system, consolidate_memories, extract_memories, load_memories
 
+from cron_scheduler import CronJob, acknowledge_cron_jobs
 
 
 MODEL = "deepseek-flash"
@@ -29,7 +30,8 @@ BACKGROUND = BackgroundManager(run_bash_command)
 SYSTEM = (
     f"你是一个编程助手，当前工作目录是 {Path.cwd()}。\n"
     f"根据任务选择合适的工具。有对应的文件工具时，优先使用文件工具。使用 {SHELL} 的语法。\n"
-        "只有后续操作无需立即等待结果时，才将 bash 的 run_in_background 设为 true。\n"
+    "只有后续操作无需立即等待结果时，才将 bash 的 run_in_background 设为 true。\n"
+    "当用户要求在未来的本地时间开始任务，或按固定时间重复执行时，使用 schedule_cron 登记。\n"
     "普通多步骤任务用 todo_write 记录计划和进度。\n"
     "需要记录前置依赖或跨会话保留进度时，用任务工具管理。\n"
     "新建任务计划时，先用 create_task 创建任务，再用返回的真实 ID 调用 update_task 添加依赖。\n"
@@ -58,7 +60,13 @@ def create_client() -> Anthropic:
 
 
 # 根据对话历史调用模型，执行它请求的工具，直到这一轮没有工具请求。
-def agent_loop(messages: list, client: Anthropic, active_request: str) -> None:
+# 根据对话历史调用模型，并在首次收到回复后确认随请求发送的定时任务。
+def agent_loop(
+    messages: list,
+    client: Anthropic,
+    active_request: str,
+    waiting_for_ack: list[CronJob] | None = None,
+) -> None:
     compactor = ContextCompactor(
         client, MODEL, TRANSCRIPT_DIR, TOOL_RESULTS_DIR
     )
@@ -113,6 +121,14 @@ def agent_loop(messages: list, client: Anthropic, active_request: str) -> None:
 
             raise
         messages.append({"role": "assistant", "content": response.content})
+
+        if waiting_for_ack:
+            try:
+                acknowledge_cron_jobs(waiting_for_ack)
+            except Exception as error:
+                print(f"[定时任务] 确认交付失败：{error}")
+            finally:
+                waiting_for_ack.clear()
 
         tool_calls = []
 

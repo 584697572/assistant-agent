@@ -16,6 +16,8 @@ import time  # Python 标准库，用来在发送终止信号后短暂等待。
 import atexit  # Python 标准库，用来登记程序正常退出时执行的函数。
 import threading  # Python 标准库，用锁保护主线程和后台线程共用的数据。
 
+from cron_scheduler import cancel_job, run_list_crons, run_schedule_cron
+
 TOOLS = [
     {
         "name": "bash",
@@ -211,6 +213,55 @@ TOOLS = [
                 "task_id": {"type": "string"},
             },
             "required": ["task_id"],
+        },
+    },
+    {
+        "name": "schedule_cron",
+        "description": "登记一个定时任务，到点后将提示词交给 Agent。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "cron": {
+                    "type": "string",
+                    "description": "五段式定时规则，例如 0 9 * * * 表示每天上午 9 点。",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "到点后交给 Agent 的任务提示词。",
+                },
+                "recurring": {
+                    "type": "boolean",
+                    "description": "是否重复触发，默认为 true。",
+                },
+                "durable": {
+                    "type": "boolean",
+                    "description": "是否跨重启保留任务，默认为 true。",
+                },
+            },
+            "required": ["cron", "prompt"],
+        },
+    },
+    {
+        "name": "list_crons",
+        "description": "列出当前登记的定时任务及其 ID。",
+        "input_schema": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+        },
+    },
+    {
+        "name": "cancel_cron",
+        "description": "根据任务 ID 取消定时任务。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": "要取消的定时任务 ID。",
+                },
+            },
+            "required": ["job_id"],
         },
     },
 ]
@@ -476,4 +527,7 @@ TOOL_HANDLERS = {
     "get_task": run_get_task,
     "claim_task": run_claim_task,
     "complete_task": run_complete_task,
+    "schedule_cron": run_schedule_cron,
+    "list_crons": run_list_crons,
+    "cancel_cron": cancel_job,
 }
