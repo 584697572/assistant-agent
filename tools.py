@@ -20,6 +20,8 @@ from cron_scheduler import cancel_job, run_list_crons, run_schedule_cron
 
 from message_bus import VALID_AGENT_NAME
 
+from mcp_tools import MCP_SERVER_CONFIGS, connect_mcp
+
 TOOLS = [
     {
         "name": "bash",
@@ -266,6 +268,7 @@ TOOLS = [
             "required": ["job_id"],
         },
     },
+
 ]
 
 # 保存团队工具的参数定义，供 Lead 和队友按需加入各自的工具列表。
@@ -688,3 +691,22 @@ TOOL_HANDLERS = {
     "cancel_cron": cancel_job,
     "create_worktree": TASKS.create_worktree,
 }
+
+# 有已配置的 MCP 服务时，同时注册工具定义和处理函数。
+if MCP_SERVER_CONFIGS:
+    TOOLS.append({
+        "name": "connect_mcp",
+        "description": "连接指定的 MCP 服务，发现它提供的工具。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "enum": list(MCP_SERVER_CONFIGS),
+                    "description": "要连接的 MCP 服务名。",
+                },
+            },
+            "required": ["name"],
+        },
+    })
+    TOOL_HANDLERS["connect_mcp"] = connect_mcp

@@ -3,6 +3,8 @@ import re
 from tools import WORKDIR
 import threading  # 判断当前权限检查发生在哪个线程。
 
+import mcp_tools
+
 DENY_LIST = [
     "rm -rf /",   # 从根目录开始递归删除。
     "sudo",       # 以其他用户身份执行命令，通常是管理员。
@@ -75,8 +77,20 @@ def check_rules(tool_name: str, args: dict) -> str | None:
 
     return None
 
+
+
+
 # 按拒绝列表、规则匹配、用户确认的顺序判断工具能否执行。
 def check_permission(block) -> bool:
+
+
+    if block.name.startswith("mcp__"):
+        policy = mcp_tools.mcp_tool_policies.get(block.name, "confirm")
+        if policy == "allow":
+            return True
+
+        return ask_user(block.name, block.input, "此 MCP 工具需要用户确认。")
+    
     if block.name == "bash":
         command = block.input.get("command", "")
         reason = check_deny_list(command)

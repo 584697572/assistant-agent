@@ -36,6 +36,9 @@ from team_runtime import (
 )
 
 
+from mcp_tools import assemble_tool_pool, mcp_clients
+
+
 MODEL = "deepseek-flash"
 
 TRANSCRIPT_DIR = WORKDIR / ".transcripts"
@@ -174,11 +177,19 @@ def agent_loop(
         messages[:] = compactor.prepare(messages, active_request)
         inject_background_results(messages, BACKGROUND)
         try:
+            round_tools, round_handlers = assemble_tool_pool(
+                parent_tools, parent_handlers
+            )
+
+            round_system = system_prompt
+            if mcp_clients:
+                round_system += "\n\n已连接的 MCP 服务：" + ", ".join(mcp_clients)
+
             response = client.messages.create(
                 model=MODEL,
-                system=system_prompt,
+                system=round_system,
                 messages=messages,
-                tools=parent_tools,
+                tools=round_tools,
                 max_tokens=8000,
             )
             reactive_retries = 0
@@ -254,7 +265,7 @@ def agent_loop(
                 })
                 continue
 
-            handler = parent_handlers.get(block.name)
+            handler = round_handlers.get(block.name)
 
             try:
                 cwd = None

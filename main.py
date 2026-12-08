@@ -16,6 +16,8 @@ from cron_scheduler import (
     has_cron_queue,
 )
 
+from mcp_tools import MCP_SERVER_CONFIGS, mcp_clients
+
 # 判断是否有到期定时任务，或者 Lead 的收件箱里有新消息。
 def has_pending_agent_work() -> bool:
     return has_cron_queue() or TEAM_BUS.peek("lead")
@@ -93,8 +95,11 @@ def main() -> None:
 
     load_durable_jobs()
 
-    # 由队列处理线程调用，复用当前对话历史和模型客户端。
+    # 由队列线程运行自动回合，收到停止信号后跳过新回合。
     def run_scheduled_turn() -> None:
+        if stop_event.is_set():
+            return
+
         run_agent_turn(messages, client)
 
     threads = [
@@ -141,6 +146,16 @@ def main() -> None:
         for thread in threads:
             if thread.ident is not None:
                 thread.join(timeout=1)
+
+        if MCP_SERVER_CONFIGS:
+            with agent_lock:
+                for name, connection in mcp_clients.items():
+                    try:
+                        connection.close()
+                    except Exception as error:
+                        print(f"关闭 MCP 服务 {name} 失败：{error}")
+
+                mcp_clients.clear()
 
 
 if __name__ == "__main__":
