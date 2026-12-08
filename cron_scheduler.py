@@ -431,24 +431,27 @@ def cron_scheduler_loop(stop_event: threading.Event) -> None:
         poll_due_jobs(datetime.now())
 
 
-# Agent 空闲时处理到期任务，收到停止信号后结束循环。
+# 有待处理的事件且 Agent 空闲时，启动一轮自动处理。
 def queue_processor_loop(
     stop_event: threading.Event,
     agent_lock: threading.Lock,
     run_scheduled_turn: Callable[[], None],
+    *,
+    has_pending_work: Callable[[], bool] = has_cron_queue,
 ) -> None:
     while not stop_event.wait(0.2):
-        if not has_cron_queue():
-            continue
-
-        if not agent_lock.acquire(blocking=False):
-            continue
-
         try:
-            if has_cron_queue():
-                run_scheduled_turn()
+            if not has_pending_work():
+                continue
+
+            if not agent_lock.acquire(blocking=False):
+                continue
+
+            try:
+                if has_pending_work():
+                    run_scheduled_turn()
+            finally:
+                agent_lock.release()
         except Exception as error:
-            print(f"[定时任务] 执行这一轮时出错：{error}")
-        finally:
-            agent_lock.release()
+            print(f"[自动回合] 检查或执行失败：{error}")
 

@@ -10,11 +10,30 @@ from subagent import TASK_TOOL, run_subagent
 
 from context_compactor import ContextCompactor
 from background import BackgroundManager, inject_background_results, should_run_background
-from tools import SKILL_LOADER, TOOLS, TOOL_HANDLERS, WORKDIR, run_bash_command
+from tools import (
+    SKILL_LOADER,
+    TASKS,
+    TEAM_TOOLS,
+    TOOLS,
+    TOOL_HANDLERS,
+    WORKDIR,
+    run_bash_command,
+)
 
 from memory import build_system, consolidate_memories, extract_memories, load_memories
 
 from cron_scheduler import CronJob, acknowledge_cron_jobs
+
+
+from message_bus import MessageBus
+from team_runtime import (
+    request_teammate_shutdown,
+    run_list_teammates,
+    send_team_message,
+    spawn_teammate_thread,
+    request_teammate_plan,
+    review_teammate_plan,
+)
 
 
 MODEL = "deepseek-flash"
@@ -27,6 +46,9 @@ SHELL = "cmd.exe" if os.name == "nt" else "/bin/sh"
 
 BACKGROUND = BackgroundManager(run_bash_command)
 
+# Lead 和所有队友共用的收件箱管理对象。
+TEAM_BUS = MessageBus(WORKDIR / ".mailboxes")
+
 SYSTEM = (
     f"你是一个编程助手，当前工作目录是 {Path.cwd()}。\n"
     f"根据任务选择合适的工具。有对应的文件工具时，优先使用文件工具。使用 {SHELL} 的语法。\n"
@@ -38,6 +60,10 @@ SYSTEM = (
     "开始执行前用 claim_task 认领，完成后用 complete_task 更新状态。\n"
     "继续已有任务时，先用 list_tasks 查看状态，需要详情时用 get_task。\n"
     "遇到可以独立处理的调研或子任务时，使用 task 委派，并在 prompt 中写清目标。\n"
+    "需要队友并行工作时，先向用户说明分工，等用户明确确认后再调用 spawn_teammate。\n"
+    "用户确认分工后，先为各项工作创建任务。需要独立工作目录时，"
+    "在任务被认领前调用 create_worktree，再把该任务的 task_id 传给 spawn_teammate。\n"
+    "启动队友后结束当前回合，等待程序把团队消息送回。协作完成后，用 request_shutdown 让队友退出。\n"
     f"\n\n可用技能：\n{SKILL_LOADER.catalog()}\n\n"
     "如果当前任务适用某个技能，先调用 load_skill 获取完整说明，再按说明执行。"
     "根据工具返回的结果，用中文回答用户。命令执行失败时，说明实际错误。"
@@ -57,9 +83,15 @@ def create_client() -> Anthropic:
         base_url="https://api.deepseek.com/anthropic",
     )
 
+# 查询 Lead 这一回合的任务目录，项目根目录沿用工具的默认行为。
+def lead_tool_cwd() -> tuple[Path | None, str | None]:
+    cwd, error = TASKS.assignment_cwd("agent")
+    if cwd == WORKDIR:
+        return None, None
+
+    return cwd, error
 
 
-# 根据对话历史调用模型，执行它请求的工具，直到这一轮没有工具请求。
 # 根据对话历史调用模型，并在首次收到回复后确认随请求发送的定时任务。
 def agent_loop(
     messages: list,
@@ -75,10 +107,58 @@ def agent_loop(
     def run_task(prompt: str) -> str:
         return run_subagent(prompt, client, MODEL)
 
-    parent_tools = TOOLS + [TASK_TOOL]
+    parent_tools = TOOLS + [TASK_TOOL] + TEAM_TOOLS
+
+    # 用当前客户端和共享任务表启动一个队友。
+    def run_spawn_teammate(
+        name: str,
+        role: str,
+        prompt: str,
+        task_id: str | None = None,
+        require_plan: bool = False, 
+    ) -> str:
+        return spawn_teammate_thread(
+            name=name,
+            role=role,
+            prompt=prompt,
+            client=client,
+            model=MODEL,
+            bus=TEAM_BUS,
+            tasks=TASKS,
+            all_tools=parent_tools,
+            all_handlers=TOOL_HANDLERS,
+            task_id=task_id,
+            require_plan=require_plan,
+        )
+
+    # 以 Lead 的身份向队友发送消息。
+    def run_send_message(to: str, content: str) -> str:
+        return send_team_message(TEAM_BUS, "lead", to, content)
+
+    # 使用 Lead 的团队消息总线，向指定队友发出关机请求。
+    def run_request_shutdown(teammate: str) -> str:
+        return request_teammate_shutdown(TEAM_BUS, teammate)
+
+    # 通过共享收件箱，要求指定队友提交工作计划。
+    def run_request_plan(teammate: str, task: str) -> str:
+        return request_teammate_plan(TEAM_BUS, teammate, task)
+
+    # 核对计划所对应的任务分配，并发回 Lead 的审批结果。
+    def run_review_plan(
+        request_id: str,
+        approve: bool,
+        feedback: str = "",
+    ) -> str:
+        return review_teammate_plan(TEAM_BUS, TASKS, request_id, approve, feedback)
 
     parent_handlers = TOOL_HANDLERS.copy()
     parent_handlers["task"] = run_task
+    parent_handlers["spawn_teammate"] = run_spawn_teammate
+    parent_handlers["list_teammates"] = run_list_teammates
+    parent_handlers["send_message"] = run_send_message
+    parent_handlers["request_shutdown"] = run_request_shutdown
+    parent_handlers["request_plan"] = run_request_plan
+    parent_handlers["review_plan"] = run_review_plan
 
     round_number = 0
     rounds_since_todo = 0
@@ -119,6 +199,7 @@ def agent_loop(
                 reactive_retries += 1
                 continue
 
+            TASKS.release_completed_assignment("agent")
             raise
         messages.append({"role": "assistant", "content": response.content})
 
@@ -142,7 +223,7 @@ def agent_loop(
             if follow_up:
                 messages.append({"role": "user", "content": follow_up})
                 continue
-
+            TASKS.release_completed_assignment("agent")
             stored = extract_memories(messages, client, MODEL)
             if stored > 0:
                 consolidate_memories(client, MODEL)
@@ -176,11 +257,20 @@ def agent_loop(
             handler = parent_handlers.get(block.name)
 
             try:
-                if should_run_background(block.name, block.input):
-                    task_id = BACKGROUND.start(block)
+                cwd = None
+                cwd_error = None
+                if block.name in ("bash", "read_file", "write_file", "edit_file", "glob"):
+                    cwd, cwd_error = lead_tool_cwd()
+
+                if cwd_error is not None:
+                    output = cwd_error
+                elif should_run_background(block.name, block.input):
+                    task_id = BACKGROUND.start(block, cwd=cwd)
                     output = f"后台任务 {task_id} 已启动，结果会在之后的轮次通知。"
                 elif handler is None:
                     output = f"未知工具：{block.name}"
+                elif cwd is not None:
+                    output = handler(**block.input, cwd=cwd)
                 else:
                     output = handler(**block.input)
             except Exception as error:

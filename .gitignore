@@ -7,3 +7,5 @@ __pycache__/
 .tasks/
 .scheduled_tasks.json
 .scheduled_tasks.json.*.tmp
+/.mailboxes/
+/.worktrees/

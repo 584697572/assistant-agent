@@ -18,6 +18,8 @@ import threading  # Python 标准库，用锁保护主线程和后台线程共�
 
 from cron_scheduler import cancel_job, run_list_crons, run_schedule_cron
 
+from message_bus import VALID_AGENT_NAME
+
 TOOLS = [
     {
         "name": "bash",
@@ -266,6 +268,131 @@ TOOLS = [
     },
 ]
 
+# 保存团队工具的参数定义，供 Lead 和队友按需加入各自的工具列表。
+TEAM_TOOLS = [
+    {
+        "name": "spawn_teammate",
+        "description": "在用户确认分工后启动队友，可同时为它分配第一项任务。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "pattern": VALID_AGENT_NAME.pattern},
+                "role": {"type": "string", "description": "队友的角色。"},
+                "prompt": {"type": "string", "description": "给队友的初始指令。"},
+                "task_id": {
+                    "type": "string",
+                    "pattern": TASK_ID_PATTERN.pattern,
+                    "description": "可选的首项任务 ID。",
+                },
+                "require_plan": {
+                    "type": "boolean",
+                    "description": "为 true 时，队友启动后必须先提交计划，获批后才能修改工作区。",
+                },
+            },
+            "required": ["name", "role", "prompt"],
+        },
+    },
+    {
+        "name": "list_teammates",
+        "description": "列出当前在线的队友。",
+        "input_schema": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+        },
+    },
+    {
+        "name": "send_message",
+        "description": "向在线队友或 Lead 发送一条普通消息。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "to": {"type": "string", "description": "收件人的名字。"},
+                "content": {"type": "string", "description": "消息正文。"},
+            },
+            "required": ["to", "content"],
+        },
+    },
+    {
+        "name": "request_shutdown",
+        "description": "请求指定队友在当前一轮结束后退出。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "teammate": {
+                    "type": "string",
+                    "description": "要退出的在线队友名称。",
+                },
+            },
+            "required": ["teammate"],
+        },
+    },
+    {
+        "name": "request_plan",
+        "description": "要求指定队友先提交工作计划，再修改工作区。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "teammate": {"type": "string", "description": "队友的名字。"},
+                "task": {"type": "string", "description": "告诉队友要为哪项工作制定计划。"},
+            },
+            "required": ["teammate", "task"],
+        },
+    },
+    {
+        "name": "review_plan",
+        "description": "根据请求编号批准或退回队友提交的计划。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "request_id": {"type": "string", "description": "队友提交计划时获得的请求编号。"},
+                "approve": {"type": "boolean", "description": "为 true 时批准，为 false 时退回。"},
+                "feedback": {"type": "string", "description": "给队友的审批意见，可以省略。"},
+            },
+            "required": ["request_id", "approve"],
+        },
+    },
+    {
+        "name": "create_worktree",
+        "description": "为尚未认领的任务创建并绑定一个 Git worktree。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "pattern": r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+                    "description": "工作目录名称，例如 login-tests。",
+                },
+                "task_id": {
+                    "type": "string",
+                    "pattern": TASK_ID_PATTERN.pattern,
+                    "description": "要绑定的任务 ID。",
+                },
+            },
+            "required": ["name", "task_id"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+# 定义供队友提交工作计划的工具。
+SUBMIT_PLAN_TOOL = {
+    "name": "submit_plan",
+    "description": "将工作计划提交给 Lead 审批。",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "plan": {
+                "type": "string",
+                "description": "计划正文，说明准备做什么以及怎么验证。",
+            },
+        },
+        "required": ["plan"],
+    },
+}
+
+
+
 
 # 停止这次命令启动的 Shell，POSIX 上清理它所在的进程组。
 def _stop_process_group(process: subprocess.Popen) -> None:
@@ -315,15 +442,16 @@ atexit.register(_stop_all_shell_processes)
 signal.signal(signal.SIGTERM, _handle_termination_signal)
 
 # 启动 Shell，读取输出，并在退出前清理这次命令的进程。
-def run_bash_command(command: str) -> tuple[str, int | None]:
+def run_bash_command(command: str,*,cwd:Path|None=None) -> tuple[str, int | None]:
     process = None
 
     try:
+        working_dir = _resolve_file_path(".", cwd=cwd)
         options = {} if os.name == "nt" else {"start_new_session": True}
         process = subprocess.Popen(
             command,
             shell=True,
-            cwd=WORKDIR,
+            cwd=working_dir,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -340,7 +468,7 @@ def run_bash_command(command: str) -> tuple[str, int | None]:
 
     except subprocess.TimeoutExpired:
         return "命令执行超时，最长允许执行 120 秒。", None
-    except OSError as error:
+    except (OSError,ValueError) as error:
         return f"命令启动失败：{error}", None
 
     finally:
@@ -356,21 +484,45 @@ def run_bash_command(command: str) -> tuple[str, int | None]:
           
 
 
-# 同步执行 Bash，并把结果文字返回给模型。
-def run_bash(command: str, run_in_background: bool = False) -> str:
+# 同步执行 Shell 命令，并使用程序传入的工作目录。
+def run_bash(
+    command: str,
+    run_in_background: bool = False,
+    *,
+    cwd: Path | None = None,
+) -> str:
     if run_in_background:
         return "后台执行由主 Agent 调度。请省略 run_in_background，或将它设为 false。"
 
-    output, _ = run_bash_command(command)
+    output, _ = run_bash_command(command, cwd=cwd)
     return output
 
 #把 Agent 启动时所在的目录存到 WORKDIR，作为文件工具的起点和路径检查范围
 WORKDIR = Path.cwd().resolve()
 
+
+# 根据工作目录解析文件路径，并限制队友只能访问该目录内的文件。
+def _resolve_file_path(path: str, *, cwd: Path | None = None) -> Path:
+    if cwd is None:
+        return (WORKDIR / path).resolve()
+
+    if not isinstance(cwd, Path):
+        raise ValueError("工作目录必须由程序提供。")
+
+    base = cwd.resolve()
+    if not base.is_relative_to(WORKDIR):
+        raise ValueError("工作目录超出项目范围。")
+
+    file_path = (base / path).resolve()
+    if not file_path.is_relative_to(base):
+        raise ValueError(f"文件路径超出当前工作目录：{path}")
+
+    return file_path
+
 # 读取项目内的 UTF-8 文本文件，按需返回前几行和剩余行数。
-def run_read(path: str, limit: int | None = None) -> str:
+def run_read(path: str, limit: int | None = None, *, cwd: Path | None = None) -> str:
     try:
-        file_path = (WORKDIR / path).resolve()
+        file_path = _resolve_file_path(path, cwd=cwd)
         content = file_path.read_text(encoding="utf-8")
 
         if limit is None or limit <= 0:
@@ -388,9 +540,9 @@ def run_read(path: str, limit: int | None = None) -> str:
         return f"读取文件失败：{error}"
 
 # 在项目目录内创建或覆盖 UTF-8 文本文件，返回写入结果。
-def run_write(path: str, content: str) -> str:
+def run_write(path: str, content: str, *, cwd: Path | None = None) -> str:
     try:
-        file_path = (WORKDIR / path).resolve()
+        file_path = _resolve_file_path(path, cwd=cwd)
         file_path.parent.mkdir(parents=True, exist_ok=True)
         written = file_path.write_text(content, encoding="utf-8")
         return f"已向 {path} 写入 {written} 个字符。"
@@ -398,12 +550,12 @@ def run_write(path: str, content: str) -> str:
         return f"写入文件失败：{error}"
 
 # 在项目内的 UTF-8 文本文件中查找原文，只替换第一次出现的位置。
-def run_edit(path: str, old_text: str, new_text: str) -> str:
+def run_edit(path: str, old_text: str, new_text: str, *, cwd: Path | None = None) ->str:
     if not old_text:
         return "修改失败：要查找的原文不能为空。"
 
     try:
-        file_path = (WORKDIR / path).resolve()
+        file_path = _resolve_file_path(path, cwd=cwd)
         content = file_path.read_text(encoding="utf-8")
 
         if old_text not in content:
@@ -415,13 +567,14 @@ def run_edit(path: str, old_text: str, new_text: str) -> str:
     except (OSError, ValueError) as error:
         return f"修改文件失败：{error}"
 
-# 按通配符查找项目内的路径，去重排序后最多返回 200 条。
-def run_glob(pattern: str) -> str:
+# 从指定工作目录按通配符查找路径，最多返回 200 条。
+def run_glob(pattern: str, *, cwd: Path | None = None) -> str:
     try:
+        base = _resolve_file_path(".", cwd=cwd)
         matched_paths = set()
 
-        for match in glob(pattern, root_dir=WORKDIR, recursive=True):
-            if (WORKDIR / match).resolve().is_relative_to(WORKDIR):
+        for match in glob(pattern, root_dir=base, recursive=True):
+            if (base / match).resolve().is_relative_to(base):
                 matched_paths.add(match)
 
         matches = sorted(matched_paths)
@@ -488,6 +641,9 @@ def run_list_tasks() -> str:
         if task.blockedBy:
             dependencies = ", ".join(task.blockedBy)
             line += f" [前置任务：{dependencies}]"
+            
+        if task.worktree:
+            line += f" [worktree：{task.worktree}]"       
 
         lines.append(line)
 
@@ -530,4 +686,5 @@ TOOL_HANDLERS = {
     "schedule_cron": run_schedule_cron,
     "list_crons": run_list_crons,
     "cancel_cron": cancel_job,
+    "create_worktree": TASKS.create_worktree,
 }

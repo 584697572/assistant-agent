@@ -1,5 +1,6 @@
 import threading  # Python 标准库，用来创建后台线程和线程锁。
 from collections.abc import Callable  # Python 标准库，用来标注作为参数传入的函数。
+from pathlib import Path  # 用来标注后台命令的工作目录。
 
 # 判断工具调用是否明确要求把 Bash 命令放到后台执行。
 def should_run_background(tool_name: str, tool_input: dict) -> bool:
@@ -11,7 +12,7 @@ def should_run_background(tool_name: str, tool_input: dict) -> bool:
 class BackgroundManager:
     # 初始化后台任务记录、结果、待收集队列、编号和线程锁。
     # 保存命令执行函数，并初始化后台任务记录。
-    def __init__(self, run_command: Callable[[str], tuple[str, int | None]]) -> None:
+    def __init__(self, run_command: Callable[..., tuple[str, int | None]]) -> None:
         self._run_command = run_command
         self.tasks: dict[str, dict] = {}    #	按 ID 记录命令和状态，例如 bg_0001 正在运行。
         self.results: dict[str, str] = {}   #	按 ID 保存命令执行后的结果文字。
@@ -20,10 +21,14 @@ class BackgroundManager:
         self._lock = threading.Lock()       #	主线程和后台线程都可能读写这些记录。加锁让同一时间只有一个线程操作受保护的数据。
 
 
-    # 执行后台命令，把完成状态和结果放进待收集队列。
-    def _run(self, task_id: str, command: str) -> None:
+    # 在指定目录执行后台命令，并把结果放进待收集队列。
+    def _run(self, task_id: str, command: str, cwd: Path | None) -> None:
         try:
-            result, exit_code = self._run_command(command)
+            if cwd is None:
+                result, exit_code = self._run_command(command)
+            else:
+                result, exit_code = self._run_command(command, cwd=cwd)
+
             status = "completed" if exit_code == 0 else "failed"
         except Exception as error:
             result = f"命令执行失败：{type(error).__name__}：{error}"
@@ -40,7 +45,7 @@ class BackgroundManager:
 
 
     # 登记后台任务，启动线程，并立即返回后台任务 ID。
-    def start(self, block) -> str:
+    def start(self, block, *, cwd: Path | None = None) -> str:
         if block.name != "bash":
             raise ValueError("只有 bash 命令可以在后台运行。")
 
@@ -55,11 +60,12 @@ class BackgroundManager:
                 "tool_use_id": block.id,
                 "command": command,
                 "status": "running",
+                "cwd": cwd,
             }
 
         thread = threading.Thread(
             target=self._run,
-            args=(task_id, command),
+            args=(task_id, command, cwd),
             daemon=True,
         )
 
@@ -72,6 +78,15 @@ class BackgroundManager:
 
         print(f"[后台任务已启动] {task_id}：{command[:60]}")
         return task_id
+
+    # 检查是否还有从指定目录启动的后台命令正在运行。
+    def has_running_command_in(self, cwd: Path) -> bool:
+        with self._lock:
+            for task in self.tasks.values():
+                if task["status"] == "running" and task["cwd"] == cwd:
+                    return True
+
+        return False
 
 
     # 取走已经结束的后台任务，返回通知文字列表。

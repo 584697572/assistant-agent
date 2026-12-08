@@ -5,6 +5,25 @@ from pathlib import Path  # Python 标准库，用来拼接和检查文件路径
 import json  # Python 标准库，用来把任务数据写入 JSON 文件。
 import secrets  # Python 标准库，用来生成随机任务 ID。
 
+import threading  # 用锁保护多个线程对同一个任务表的操作。
+import os
+
+
+from collections.abc import Generator # 标注使用 yield 的上下文管理器。
+from contextlib import contextmanager  # 让带 yield 的函数可以用在 with 里。
+
+if os.name == "nt":
+    import msvcrt  # Windows 标准库，用于锁定文件的一段字节。
+else:
+    import fcntl  # Unix 标准库，用于对文件加锁和解锁。
+
+from worktree import (
+    create_git_worktree,
+    registered_worktree_path,
+    remove_git_worktree,
+    worktree_path,
+)
+
 TASK_ID_PATTERN = re.compile(r"^task_[0-9a-f]{8}$")
 
 @dataclass
@@ -15,13 +34,22 @@ class Task:
     status: str             #"pending"，等待开始
     owner: str | None       #None，还没人认领
     blockedBy: list[str]	#["task_a1b2c3d4"]，里面是「建表」任务的 ID
-
+    worktree: str | None = None  # 任务绑定的 worktree 名称，未绑定时为 None。
 
 class TaskStore:
     # 保存任务目录和工作区根目录，供读写时检查路径。
     def __init__(self, directory: Path, workdir: Path) -> None:
         self.directory = directory
         self.workdir = workdir
+        self._lock = threading.RLock()
+        self._assignment_versions: dict[str, int] = {}
+        self._assignments: dict[str, tuple[str, Path]] = {}  # 负责人对应的任务 ID 和工作目录。
+        self._file_lock_held = False  # 记录外层任务操作是否已经拿到文件锁。
+
+    # 任务分配变动后，将负责人的版本号加一。
+    def _advance_assignment_version(self, owner: str) -> None:
+        version = self._assignment_versions.get(owner, 0)
+        self._assignment_versions[owner] = version + 1
 
     # 获取任务目录的实际路径，按需创建目录，并检查它是否在工作区内。
     def _root(self, create: bool = False) -> Path:
@@ -33,6 +61,35 @@ class TaskStore:
             raise ValueError("任务目录指向了工作区外。")
 
         return root
+
+
+    # 同时锁住当前进程内的线程和其他进程对任务板的写入操作。
+    @contextmanager
+    def _task_write_lock(self) -> Generator[None, None, None]:
+        with self._lock:
+            if self._file_lock_held:
+                yield
+                return
+
+            lock_path = self._root(create=True) / ".lock"
+            with lock_path.open("a+b") as handle:
+                if os.name == "nt":
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                else:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+
+                self._file_lock_held = True
+                try:
+                    yield
+                finally:
+                    self._file_lock_held = False
+                    if os.name == "nt":
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
 
     # 根据任务 ID 生成 JSON 文件路径，并确认它实际位于任务目录内。
     def _path(self, task_id: str, create_root: bool = False) -> Path:
@@ -52,65 +109,157 @@ class TaskStore:
 
     # 创建一条待认领的任务，写入磁盘并返回任务对象。
     def create(self, subject: str, description: str = "") -> Task:
-        subject = subject.strip()
-        if not subject:
-            raise ValueError("任务标题不能为空。")
+        with self._task_write_lock():
+            subject = subject.strip()
+            if not subject:
+                raise ValueError("任务标题不能为空。")
 
-        for _ in range(100):
-            task = Task(
-                id=f"task_{secrets.token_hex(4)}",
-                subject=subject,
-                description=description,
-                status="pending",
-                owner=None,
-                blockedBy=[],
-            )
+            for _ in range(100):
+                task = Task(
+                    id=f"task_{secrets.token_hex(4)}",
+                    subject=subject,
+                    description=description,
+                    status="pending",
+                    owner=None,
+                    blockedBy=[],
+                )
 
-            try:
-                path = self._path(task.id, create_root=True)
-                with path.open("x", encoding="utf-8") as handle:
-                    json.dump(asdict(task), handle, ensure_ascii=False, indent=2)
-                return task
-            except FileExistsError:
-                continue
+                try:
+                    path = self._path(task.id, create_root=True)
+                    with path.open("x", encoding="utf-8") as handle:
+                        json.dump(asdict(task), handle, ensure_ascii=False, indent=2)
+                    return task
+                except FileExistsError:
+                    continue
 
-        raise RuntimeError("未能生成唯一的任务 ID。")
+            raise RuntimeError("未能生成唯一的任务 ID。")
 
 
     # 按 ID 读取任务文件，并校验文件里的 ID 和状态。
     def load(self, task_id: str) -> Task:
-        path = self._path(task_id)
-        text = path.read_text(encoding="utf-8")
-        data = json.loads(text)
-        task = Task(**data)
+        with self._task_write_lock():
+            path = self._path(task_id)
+            text = path.read_text(encoding="utf-8")
+            data = json.loads(text)
+            task = Task(**data)
 
-        if task.id != task_id:
-            raise ValueError(f"任务文件中的 ID 与请求的 ID 不一致：{task_id}")
+            if task.id != task_id:
+                raise ValueError(f"任务文件中的 ID 与请求的 ID 不一致：{task_id}")
 
-        if task.status not in ("pending", "in_progress", "completed"):
-            raise ValueError(f"无效的任务状态：{task.status}")
+            if task.status not in ("pending", "in_progress", "completed"):
+                raise ValueError(f"无效的任务状态：{task.status}")
 
-        return task
+            return task
+
+        
+        
 
 
-    # 把任务的当前内容写回它自己的 JSON 文件。
+    # 先把任务写入临时文件，写完后再替换正式文件。
     def save(self, task: Task) -> None:
-        path = self._path(task.id, create_root=True)
-        text = json.dumps(asdict(task), ensure_ascii=False, indent=2)
-        path.write_text(text, encoding="utf-8")
+        with self._task_write_lock():
+            path = self._path(task.id, create_root=True)
+            temporary = path.with_name(
+                f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
 
-    # 读取目录中的所有任务文件，返回 Task 实例列表。
+            try:
+                text = json.dumps(asdict(task), ensure_ascii=False, indent=2)
+                temporary.write_text(text, encoding="utf-8")
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+
+    # 在同一把锁内读取所有任务文件，返回 Task 实例列表。
     def list_tasks(self) -> list[Task]:
         if not self.directory.exists():
             return []
 
-        root = self._root()
-        tasks = []
-        for path in sorted(root.glob("task_*.json")):
-            task = self.load(path.stem)
-            tasks.append(task)
+        with self._task_write_lock():
+            root = self._root()
+            tasks = []
+            for path in sorted(root.glob("task_*.json")):
+                task = self.load(path.stem)
+                tasks.append(task)
 
-        return tasks
+            return tasks
+
+    # 为尚未认领的任务创建 worktree，并保存绑定。
+    def create_worktree(self, name: str, task_id: str) -> str:
+        with self._task_write_lock():
+            try:
+                task = self.load(task_id)
+            except (OSError, ValueError) as error:
+                return f"无法读取任务 {task_id}：{error}"
+
+            if task.status != "pending" or task.owner is not None:
+                return f"任务 {task_id} 必须尚未认领。"
+
+            if task.worktree is not None:
+                return f"任务 {task_id} 已绑定 worktree {task.worktree}。"
+
+            for candidate in self.list_tasks():
+                if candidate.worktree == name:
+                    return f"worktree {name} 已绑定到任务 {candidate.id}。"
+
+            path, error = create_git_worktree(self.workdir, name)
+            if path is None:
+                return error or "创建 worktree 失败。"
+
+            task.worktree = name
+            try:
+                self.save(task)
+            except (OSError, ValueError) as error:
+                return f"worktree 已创建在 {path}，但任务绑定保存失败：{error}"
+
+            return f"已为任务 {task_id} 创建并绑定 worktree：{path}"
+
+
+    # 确认任务完成且目录已释放，移除 worktree 后清空任务绑定。
+    def remove_worktree(self, name: str, *, discard_changes: bool = False) -> str:
+        with self._task_write_lock():
+            try:
+                path = worktree_path(self.workdir, name)
+            except ValueError as error:
+                return str(error)
+
+            bound_tasks = []
+            for task in self.list_tasks():
+                if task.worktree == name:
+                    if task.status != "completed":
+                        return f"任务 {task.id} 还没完成，暂不能移除 worktree。"
+                    bound_tasks.append(task)
+
+            if not bound_tasks:
+                return f"worktree {name} 没有绑定到任务。"
+
+            for owner, (_, cwd) in self._assignments.items():
+                if cwd == path:
+                    return f"{owner} 的当前回合还在使用这个目录，请等回合结束。"
+
+            ok, output = remove_git_worktree(
+                self.workdir, name, discard_changes=discard_changes
+            )
+            if not ok:
+                return output
+
+            for task in bound_tasks:
+                task.worktree = None
+                try:
+                    self.save(task)
+                except (OSError, ValueError) as error:
+                    return f"目录已移除，但任务 {task.id} 的绑定保存失败：{error}"
+
+            return f"已移除 worktree {name}，并清空任务绑定。Git 分支已保留。"
+
+
+    # 确定任务的工作目录，并验证任务绑定的 worktree。
+    def task_worktree_cwd(self, task: Task) -> tuple[Path | None, str | None]:
+        if task.worktree is None:
+            return self.workdir.resolve(), None
+
+        return registered_worktree_path(self.workdir, task.worktree)
 
 
     # 检查从 task_id 沿着前置依赖能否找到 target_id。
@@ -138,32 +287,33 @@ class TaskStore:
     def update_dependencies(
         self, task_id: str, add_blocked_by: list[str]
     ) -> Task:
-        if not isinstance(add_blocked_by, list):
-            raise ValueError("要添加的依赖必须是任务 ID 列表。")
+        with self._task_write_lock():
+            if not isinstance(add_blocked_by, list):
+                raise ValueError("要添加的依赖必须是任务 ID 列表。")
 
-        task = self.load(task_id)
-        if task.status != "pending" or task.owner is not None:
-            raise ValueError("只有尚未被认领的待开始任务才能修改依赖。")
+            task = self.load(task_id)
+            if task.status != "pending" or task.owner is not None:
+                raise ValueError("只有尚未被认领的待开始任务才能修改依赖。")
 
-        dependencies = list(dict.fromkeys(add_blocked_by))
+            dependencies = list(dict.fromkeys(add_blocked_by))
 
-        for dependency in dependencies:
-            if dependency == task_id:
-                raise ValueError("任务不能依赖自己。")
+            for dependency in dependencies:
+                if dependency == task_id:
+                    raise ValueError("任务不能依赖自己。")
 
-            if not self.exists(dependency):
-                raise ValueError(f"前置任务不存在：{dependency}")
+                if not self.exists(dependency):
+                    raise ValueError(f"前置任务不存在：{dependency}")
 
-            if dependency not in task.blockedBy:
-                if self._depends_on(dependency, task_id):
-                    raise ValueError(f"添加依赖会形成环：{task_id} -> {dependency}")
+                if dependency not in task.blockedBy:
+                    if self._depends_on(dependency, task_id):
+                        raise ValueError(f"添加依赖会形成环：{task_id} -> {dependency}")
 
-        for dependency in dependencies:
-            if dependency not in task.blockedBy:
-                task.blockedBy.append(dependency)
+            for dependency in dependencies:
+                if dependency not in task.blockedBy:
+                    task.blockedBy.append(dependency)
 
-        self.save(task)
-        return task
+            self.save(task)
+            return task
 
 
     # 返回尚未完成或无法读取的前置任务 ID。
@@ -188,61 +338,192 @@ class TaskStore:
         return not self.incomplete_dependencies(task)
 
 
-        # 认领一条前置依赖已满足的待开始任务，并将状态写回磁盘。
+    # 查找某个负责人还没完成的任务，找不到就返回 None。
+    def owner_in_progress(self, owner: str) -> Task | None:
+        with self._lock:
+            for task in self.list_tasks():
+                if task.owner == owner and task.status == "in_progress":
+                    return task
+        return None
+
+    # 查找并核对当前分配的工作目录，任务完成后仍可用于收尾。
+    def assignment_cwd(self, owner: str) -> tuple[Path | None, str | None]:
+        with self._lock:
+            assignment = self._assignments.get(owner)
+            recorded_cwd = None
+
+            if assignment is None:
+                task = self.owner_in_progress(owner)
+                if task is None:
+                    return None, None
+            else:
+                task_id, recorded_cwd = assignment
+                task = self.load(task_id)
+                if task.owner != owner or task.status not in ("in_progress", "completed"):
+                    return None, f"{owner} 的任务分配已失效。"
+
+            cwd, error = self.task_worktree_cwd(task)
+            if cwd is None:
+                return None, error
+
+            if recorded_cwd is not None and cwd != recorded_cwd:
+                return None, f"任务 {task.id} 的工作目录已变更。"
+
+            self._assignments[owner] = (task.id, cwd)
+            return cwd, None
+
+
+    # 读取负责人当前的分配版本和正在执行的任务 ID。
+    def current_work_identity(self, owner: str) -> tuple[int, str | None]:
+        with self._lock:
+            version = self._assignment_versions.get(owner, 0)
+
+            assignment = self._assignments.get(owner)
+            if assignment is not None:
+                task_id, _ = assignment
+                return version, task_id
+            
+            task = self.owner_in_progress(owner)
+            task_id = task.id if task is not None else None
+            return version, task_id
+
+    # 回合结束时，清理已经完成的任务分配记录。
+    def release_completed_assignment(self, owner: str) -> bool:
+        with self._lock:
+            assignment = self._assignments.get(owner)
+            if assignment is None:
+                return False
+
+            task_id, _ = assignment
+            task = self.load(task_id)
+            if task.owner != owner or task.status != "completed":
+                return False
+
+            self._assignments.pop(owner)
+            return True
+
+
+    # 队友退出时归还未完成的任务，并清理目录记录。
+    def release_assignment(self, owner: str) -> bool:
+        with self._task_write_lock():
+            try:
+                task = self.owner_in_progress(owner)
+                if task is None:
+                    return False
+
+                task.owner = None
+                task.status = "pending"
+                self.save(task)
+                return True
+            finally:
+                self._assignments.pop(owner, None)
+
+
+    # 在同一把锁内检查并认领任务，避免多个队友同时领到。
     def claim_task(self, task_id: str, owner: str = "agent") -> str:
-        task = self.load(task_id)
+        with self._task_write_lock():
+            task = self.load(task_id)
 
-        if task.status != "pending":
-            return f"任务 {task_id} 当前是 {task.status}，无法认领。"
+            if task.status != "pending":
+                return f"任务 {task_id} 当前是 {task.status}，无法认领。"
 
-        dependencies = self.incomplete_dependencies(task)
-        if dependencies:
-            return f"任务仍被前置任务阻塞：{', '.join(dependencies)}"
+            if task.owner is not None:
+                return f"任务 {task_id} 已由 {task.owner} 认领。"
 
-        task.owner = owner
-        task.status = "in_progress"
-        self.save(task)
+            current = self.owner_in_progress(owner)
+            if current is not None:
+                return f"{owner} 需要先完成任务 {current.id}，才能认领新任务。"
+
+            assignment = self._assignments.get(owner)
+            if assignment is not None:
+                assigned_task_id, _ = assignment
+                return f"任务 {assigned_task_id} 的分配仍在使用，请结束当前回合后再认领。"
+            
+            dependencies = self.incomplete_dependencies(task)
+            if dependencies:
+                return f"任务仍被前置任务阻塞：{', '.join(dependencies)}"
+
+            cwd, error = self.task_worktree_cwd(task)
+            if cwd is None:
+                return f"无法认领任务 {task_id}：{error}"
+
+            task.owner = owner
+            task.status = "in_progress"
+            self.save(task)
+            self._assignments[owner] = (task.id, cwd)
+            self._advance_assignment_version(owner)
 
         print(f"[认领] {task.subject}，负责人：{owner}")
         return f"已认领任务 {task.id}（{task.subject}）。"
 
+    
+
 
     # 完成由当前负责人认领的任务，并报告新解锁的后置任务。
     def complete_task(self, task_id: str, owner: str = "agent") -> str:
-        task = self.load(task_id)
+        with self._task_write_lock():
+            task = self.load(task_id)
 
-        if task.status != "in_progress":
-            return f"任务 {task_id} 当前是 {task.status}，无法标记为完成。"
+            if task.status != "in_progress":
+                return f"任务 {task_id} 当前是 {task.status}，无法标记为完成。"
 
-        if task.owner != owner:
-            return f"任务 {task_id} 的负责人是 {task.owner}，{owner} 无法完成它。"
+            if task.owner != owner:
+                return f"任务 {task_id} 的负责人是 {task.owner}，{owner} 无法完成它。"
 
-        ready_before = set()
-        for candidate in self.list_tasks():
-            if candidate.status == "pending" and candidate.blockedBy:
+            ready_before = set()
+            for candidate in self.list_tasks():
+                if candidate.status == "pending" and candidate.blockedBy:
+                    if self.can_start(candidate.id):
+                        ready_before.add(candidate.id)
+
+            task.status = "completed"
+            self.save(task)
+
+            unblocked = []
+            for candidate in self.list_tasks():
+                if candidate.status != "pending" or not candidate.blockedBy:
+                    continue
+
+                if candidate.id in ready_before:
+                    continue
+
                 if self.can_start(candidate.id):
-                    ready_before.add(candidate.id)
+                    unblocked.append(candidate.subject)
 
-        task.status = "completed"
-        self.save(task)
+            print(f"[完成] {task.subject}")
+            message = f"已完成任务 {task.id}（{task.subject}）。"
 
-        unblocked = []
-        for candidate in self.list_tasks():
-            if candidate.status != "pending" or not candidate.blockedBy:
-                continue
+            if unblocked:
+                subjects = ", ".join(unblocked)
+                print(f"[解锁] {subjects}")
+                message += f"\n新解锁的任务：{subjects}"
 
-            if candidate.id in ready_before:
-                continue
+            return message
 
-            if self.can_start(candidate.id):
-                unblocked.append(candidate.subject)
 
-        print(f"[完成] {task.subject}")
-        message = f"已完成任务 {task.id}（{task.subject}）。"
+    # 找出尚未认领、且所有前置任务都已完成的任务。
+    def scan_unclaimed_tasks(self) -> list[Task]:
+        with self._lock:
+            ready_tasks = []
+            for task in self.list_tasks():
+                if task.status != "pending" or task.owner is not None:
+                    continue
 
-        if unblocked:
-            subjects = ", ".join(unblocked)
-            print(f"[解锁] {subjects}")
-            message += f"\n新解锁的任务：{subjects}"
+                if self.incomplete_dependencies(task):
+                    continue
 
-        return message
+                ready_tasks.append(task)
+
+            return ready_tasks
+
+    # 空闲队友用自己的名字认领第一条仍然可用的任务。
+    def claim_next_task(self, owner: str) -> Task | None:
+        if self.owner_in_progress(owner) is not None:
+            return None
+
+        for candidate in self.scan_unclaimed_tasks():
+            result = self.claim_task(candidate.id, owner=owner)
+            if result.startswith("已认领任务 "):
+                return self.load(candidate.id)
+
+        return None
