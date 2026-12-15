@@ -1,23 +1,24 @@
-import re  # Python 标准库，用正则表达式把记忆名称整理成文件名。
-from pathlib import Path  # Python 标准库，用来拼接和检查文件路径。
+import json  # 解析模型返回的 JSON 数组，并把召回结果转成文本。
+import re  # 整理记忆文件名，提取查询中的关键词。
+from pathlib import Path  # 构建并检查记忆文件的路径。
 
-from tools import WORKDIR
+import yaml  # 读取和生成 Markdown 文件开头的 YAML 元数据。
 
-import yaml  # 第三方库 PyYAML，这里用来把记忆的元数据字典转成 YAML 文本。
-import json  # Python 标准库，用来从模型回复中解析 JSON 数组。
+from tools import WORKDIR  # 把长期记忆保存在当前项目的工作区内。
 
-
-
-MEMORY_DIR = WORKDIR / ".memory"
-MEMORY_INDEX = MEMORY_DIR / "MEMORY.md"
-MEMORY_TYPES = ("user", "feedback", "project", "reference")
+MEMORY_DIR = WORKDIR / ".memory"  # 保存当前项目的长期记忆，每条记忆单独存成 Markdown 文件。
+MEMORY_INDEX = MEMORY_DIR / "MEMORY.md"  # 汇总各条记忆的名称、文件链接和简介。
+MEMORY_TYPES = ("user", "feedback", "project", "reference")  # 允许保存的四种记忆类型。
 RECALL_CHAR_LIMIT = 20000  # 一次召回最多读取 2 万字符的记忆内容。
+
+# 候选内容出现这些临时性措辞时，跳过长期保存。
 TEMPORARY_MEMORY_MARKERS = (
     "this session", "current session", "this turn", "current turn",
     "this task", "current task", "for now", "just this time", "today only",
     "本次会话", "当前会话", "这一轮", "当前轮次",
     "本次任务", "当前任务", "暂时",
 )
+
 CONSOLIDATE_THRESHOLD = 10  # 至少有 10 条记忆时才尝试整理。
 CONSOLIDATE_INPUT_CHAR_LIMIT = 20000  # 一次整理最多发送 2 万字符的记忆材料。
 
@@ -25,7 +26,9 @@ CONSOLIDATE_INPUT_CHAR_LIMIT = 20000  # 一次整理最多发送 2 万字符的�
 # 把记忆名称转成适合用作文件名的一段文字。
 def memory_slug(name: str) -> str:
     slug = re.sub(r"[^\w]+", "-", name.lower()).strip("-_")
-    return slug or "memory"
+    if not slug:
+        return "memory"
+    return slug
 
 
 # 根据文件名找到记忆文件的路径，并检查它是否位于记忆目录内。
@@ -97,7 +100,9 @@ def rebuild_memory_index() -> None:
             continue
 
         metadata, body = parse_frontmatter(path.read_text(encoding="utf-8"))
-        name = " ".join(str(metadata.get("name") or path.stem).split())
+        # 文件头里没有名称时，使用去掉 .md 后缀的文件名。
+        raw_name = metadata.get("name") or path.stem
+        name = " ".join(str(raw_name).split())
 
         description = metadata.get("description")
         if not description:
@@ -106,6 +111,7 @@ def rebuild_memory_index() -> None:
                     description = line
                     break
 
+        # 一条索引只占一行，把换行、制表符和连续空格合成一个空格。
         description = " ".join(str(description or "").split())
         lines.append(f"- [{name}]({path.name}) - {description}")
 
@@ -233,6 +239,7 @@ def extract_json_array(text: str) -> list:
         if character != "[":
             continue
 
+        # 模型可能在数组后面补充说明。只解析当前位置开始的一个 JSON 值。
         try:
             value, _ = decoder.raw_decode(text[position:])
         except json.JSONDecodeError:
@@ -266,9 +273,9 @@ def recent_user_text(messages: list, max_turns: int = 3) -> str:
 def keyword_memory_selection(
     records: list[dict], query: str, max_items: int
 ) -> list[str]:
-    words = set(
-        re.findall(r"[a-z0-9_]{3,}|[\u4e00-\u9fff]{2,}", query.lower())
-    )
+    # 同一片段只计分一次，连续的中文字符在这里会被当作一个片段。
+    matches = re.findall(r"[a-z0-9_]{3,}|[\u4e00-\u9fff]{2,}", query.lower())
+    words = set(matches)
 
     ranked = []
     for record in records:
@@ -282,10 +289,15 @@ def keyword_memory_selection(
         if score:
             ranked.append((score, record["filename"]))
 
-    ranked.sort(key=lambda item: (-item[0], item[1]))
+    # 按分数从高到低排列，同分时按文件名从小到大排列。
+    def ranking_key(item):
+        score, filename = item
+        return -score, filename
+
+    ranked.sort(key=ranking_key)
 
     filenames = []
-    for score, filename in ranked[:max_items]:
+    for _, filename in ranked[:max_items]:
         filenames.append(filename)
 
     return filenames
@@ -302,6 +314,7 @@ def select_relevant_memories(
         return []
 
     catalog_lines = []
+    # 本次目录临时从 0 编号，模型只需返回编号，程序再找回对应文件名。
     for index, record in enumerate(records):
         name = " ".join(record["name"].split())
         description = " ".join(record["description"].split())
@@ -329,12 +342,16 @@ def select_relevant_memories(
 
         selected = []
         for index in indices:
-            if isinstance(index, int) and 0 <= index < len(records):
-                filename = records[index]["filename"]
-                if filename not in selected:
-                    selected.append(filename)
-                if len(selected) == max_items:
-                    break
+            if not isinstance(index, int):
+                continue
+            if index < 0 or index >= len(records):
+                continue
+
+            filename = records[index]["filename"]
+            if filename not in selected:
+                selected.append(filename)
+            if len(selected) == max_items:
+                break
 
         return selected
 
@@ -417,6 +434,7 @@ def validate_memory_record(
     if not name or mem_type not in MEMORY_TYPES or not description or not body:
         return None
 
+    # 提取新记忆时要求模型说明适用范围。整理已保存的记忆时不要求这个字段。
     if require_scope and scope not in ("persistent", "current_task"):
         return None
 
@@ -523,6 +541,7 @@ def extract_memories(messages: list, client, model: str) -> int:
             if not should_store_memory(candidate, existing_records):
                 continue
 
+            # scope 只用于筛选候选记录，文件中只保存名称、类型、简介和正文。
             write_memory_file(
                 candidate["name"],
                 candidate["type"],
@@ -596,6 +615,7 @@ def consolidate_memories(client, model: str) -> int:
         if not consolidated:
             raise ValueError("整理结果中没有有效的记忆。")
 
+        # 整理会整体替换文件。先按原文件名备份完整文本，失败时才能原样恢复。
         snapshot = {}
         for record in records:
             filename = record["filename"]
@@ -624,6 +644,7 @@ def consolidate_memories(client, model: str) -> int:
             rebuild_memory_index()
 
         except Exception:
+            # 新文件可能只写完一部分，先清掉这些文件，再按备份恢复旧记忆和索引。
             for path in MEMORY_DIR.glob("*.md"):
                 if path.name == MEMORY_INDEX.name:
                     continue

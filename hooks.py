@@ -1,5 +1,5 @@
-from permission import check_permission
-from tools import WORKDIR
+from permission import check_permission  # 执行工具前判断是否允许本次操作。
+from tools import WORKDIR  # 用户提交问题时显示项目根目录。
 
 # 每个事件名对应一个列表，列表里存放该事件触发时要执行的函数。
 HOOKS = {
@@ -17,12 +17,14 @@ def register_hook(event: str, callback):
 
 # 按登记顺序调用该事件的回调，第一个非 None 的结果会提前返回。
 def trigger_hooks(event: str, *args):
+    # 同一个事件的每个回调都收到这一整组参数。
     for callback in HOOKS[event]:
         result = callback(*args)
         if result is not None:
             return result
 
     return None
+
 
 # 检查权限、执行指定工具，并触发工具执行后的钩子。
 def execute_tool(block, handlers: dict) -> str:
@@ -43,7 +45,8 @@ def execute_tool(block, handlers: dict) -> str:
     trigger_hooks("PostToolUse", block, output)
     return str(output)
 
-# 调用 s03 的权限检查，允许时返回 None，拒绝时返回提示文字。
+
+# 检查本次工具调用的权限，放行时返回 None，拒绝时返回给模型的提示文字。
 def permission_hook(block) -> str | None:
     allowed = check_permission(block)
     if allowed:
@@ -59,6 +62,7 @@ def log_hook(block) -> None:
     print(f"[钩子] 工具:{block.name}参数:({preview})")
     return None
 
+
 # 检查工具输出的长度，超过 10 万个字符时打印提醒。
 def large_output_hook(block, output) -> None:
     output_text = str(output)
@@ -69,12 +73,14 @@ def large_output_hook(block, output) -> None:
 
     return None
 
+
 # 用户提交问题后，在终端打印当前工作目录。
 def context_inject_hook(_query: str) -> None:
     print(f"[钩子] 当前工作目录：{WORKDIR}")
     return None
 
-# 当前问题即将处理完时，统计并打印整个会话里的工具结果数量。
+
+# 在结束前统计当前历史中仍然保留的工具结果，已归档的结果不在统计范围内。
 def summary_hook(messages: list) -> None:
     tool_count = 0
 
@@ -85,13 +91,16 @@ def summary_hook(messages: list) -> None:
             continue
 
         for block in content:
-            if isinstance(block, dict):
-                if block.get("type") == "tool_result":
-                    tool_count += 1
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_result":
+                tool_count += 1
 
     print(f"[钩子] 本次会话累计记录了 {tool_count} 条工具结果。")
     return None
 
+
+# 先检查权限。拒绝时 trigger_hooks 会立即返回，后面的日志钩子不会执行。
 register_hook("PreToolUse", permission_hook)
 register_hook("PreToolUse", log_hook)
 register_hook("PostToolUse", large_output_hook)

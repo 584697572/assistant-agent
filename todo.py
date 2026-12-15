@@ -1,8 +1,8 @@
 import ast   # Python 标准库，在这里用来解析写成字符串的 Python 列表。
 import json  # Python 标准库，在这里用来把 JSON 字符串解析成 Python 数据。
-from task_store import TASK_ID_PATTERN, TaskStore
 
 
+# 在内存里保存当前待办清单，只有整份新清单都合法时才替换旧清单。
 class TodoManager:
     # 创建一个待办管理器，并为它准备一个空的任务列表。
     def __init__(self):
@@ -14,6 +14,7 @@ class TodoManager:
             try:
                 todos = json.loads(todos)
             except json.JSONDecodeError:
+                # 兼容使用单引号的 Python 列表文本，只解析字面量。
                 try:
                     todos = ast.literal_eval(todos)
                 except (SyntaxError, ValueError) as error:
@@ -28,18 +29,18 @@ class TodoManager:
         validated = []
         in_progress_count = 0
 
-        for index, todo in enumerate(todos):
+        for item_number, todo in enumerate(todos, start=1):
             if not isinstance(todo, dict):
-                raise ValueError(f"第 {index + 1} 项待办必须是字典。")
+                raise ValueError(f"第 {item_number} 项待办必须是字典。")
 
             content = str(todo.get("content", "")).strip()
             status = str(todo.get("status", "pending")).lower()
 
             if not content:
-                raise ValueError(f"第 {index + 1} 项待办的内容不能为空。")
+                raise ValueError(f"第 {item_number} 项待办的内容不能为空。")
 
             if status not in ("pending", "in_progress", "completed"):
-                raise ValueError(f"第 {index + 1} 项待办的状态无效：{status}")
+                raise ValueError(f"第 {item_number} 项待办的状态无效：{status}")
 
             if status == "in_progress":
                 in_progress_count += 1

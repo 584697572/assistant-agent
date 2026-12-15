@@ -14,6 +14,7 @@ def is_valid_agent_name(name: str) -> bool:
     return VALID_AGENT_NAME.fullmatch(name) is not None
 
 
+# 每个成员对应一个 JSONL 收件箱。消息保存在磁盘上，线程通过条件变量等待新消息。
 class MessageBus:
     # 保存收件箱目录，并创建读写共用的锁和消息通知对象。
     def __init__(self, mailbox_dir: Path) -> None:
@@ -55,8 +56,8 @@ class MessageBus:
             self.mailbox_dir.mkdir(parents=True, exist_ok=True)
             with inbox.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(message, ensure_ascii=True) + "\n")
+            # 所有成员共用这个通知对象，唤醒后每个成员只检查自己的收件箱。
             self._changed.notify_all()
-
 
     # 在调用方持锁时读出收件箱中的全部消息，并删除已读文件。
     def _read_unlocked(self, agent: str) -> list[dict]:
@@ -77,7 +78,6 @@ class MessageBus:
     def read_inbox(self, agent: str) -> list[dict]:
         with self._lock:
             return self._read_unlocked(agent)
-
 
     # 检查指定成员的收件箱里有没有待收消息。
     def peek(self, agent: str) -> bool:
@@ -104,6 +104,7 @@ class MessageBus:
                     if remaining <= 0:
                         return []
 
+                # 等待时暂时释放锁，发送方才能写信。被唤醒后重新拿锁并检查收件箱。
                 self._changed.wait(remaining)
 
             return self._read_unlocked(agent)

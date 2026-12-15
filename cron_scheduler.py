@@ -1,29 +1,32 @@
-import json  # 把任务字典转换成 JSON 文本。
-import os  # 取得当前进程编号，并替换正式存档文件。
-import threading  # 创建锁，并取得当前线程编号。
-from dataclasses import asdict, dataclass  # 定义数据类，并把任务对象转成字典。
-from datetime import datetime  # 表示一个具体的日期和时间。
-from pathlib import Path  # 拼接文件路径并读写文件。
-import secrets  # 生成随机的定时任务 ID。
-from collections.abc import Callable  # 标注作为参数传入的函数。
+import json  # 在任务列表和磁盘上的 JSON 文本之间转换。
+import os  # 取得进程编号，并用写好的临时文件替换正式存档。
+import secrets  # 生成随机的定时任务编号。
+import threading  # 创建线程锁和停止信号，并取得当前线程编号。
+from collections.abc import Callable  # 标注检查待办事件和执行对话的回调函数。
+from dataclasses import (
+    asdict,  # 把任务对象转换成可写入 JSON 的字典。
+    dataclass,  # 根据字段定义自动生成 CronJob 的初始化方法。
+)
+from datetime import datetime  # 取得本地时间，判断任务是否到点。
+from pathlib import Path  # 构建存档路径并读写任务文件。
 
 
 # 保存一条定时任务的执行时间、提示词和交付状态。
 @dataclass
 class CronJob:
-    id: str         #id 是任务编号
-    cron: str       #`cron` 记录什么时候触发
-    prompt: str     #`prompt` 记录到点后交给 Agent 什么任务。
-    recurring: bool #recurring 控制是否重复执行。设为 False 时，提示词成功交给模型后，这条一次性任务就会被移除。
-    durable: bool   #durable 控制是否写入磁盘，以便程序重启后恢复任务。
-    pending_delivery: bool = False #pending_delivery 表示任务已经到点、正在等交付给模型。
-    last_fired: str | None = None   #- `last_fired` 记录上次触发的分钟，避免调度器每秒检查时，在同一分钟反复把它入队。
+    id: str  # 定时任务编号，用于查询和取消任务。
+    cron: str  # 依次指定分钟、小时、日期、月份和星期的触发规则。
+    prompt: str  # 到点后交给主 Agent 的任务说明。
+    recurring: bool  # 是否重复执行，一次性任务在确认交付后移除。
+    durable: bool  # 是否写入磁盘，供程序重启后恢复。
+    pending_delivery: bool = False  # 已到点，尚未确认模型收到这次任务。
+    last_fired: str | None = None  # 上次触发的分钟，避免同一分钟重复入队。
 
 
 # 保存需要跨重启保留的定时任务的 JSON 文件路径。
 DURABLE_PATH = Path.cwd() / ".scheduled_tasks.json"
 
-# 按任务 ID 保存当前内存中的定时任务。
+# 内存中的全部定时任务，包括未到点的任务和已经到点但还未确认交付的任务。
 scheduled_jobs: dict[str, CronJob] = {}
 
 # 保护任务记录和存档操作，允许同一个线程重复获取这把锁。
@@ -63,17 +66,20 @@ def cron_matches(cron_expr: str, moment: datetime) -> bool:
 
     minute, hour, day, month, weekday = fields
 
-    if not (
-        _cron_field_matches(minute, moment.minute)
-        and _cron_field_matches(hour, moment.hour)
-        and _cron_field_matches(month, moment.month)
-    ):
+    # 分钟、小时、月份三项都必须匹配。
+    if not _cron_field_matches(minute, moment.minute):
+        return False
+    if not _cron_field_matches(hour, moment.hour):
+        return False
+    if not _cron_field_matches(month, moment.month):
         return False
 
+    # Python 用 0 表示星期一，这里用 0 表示星期日。
     cron_weekday = (moment.weekday() + 1) % 7
     day_matches = _cron_field_matches(day, moment.day)
     weekday_matches = _cron_field_matches(weekday, cron_weekday)
 
+    # 日期和星期只有一项受限时看那一项，两项都受限时满足其中一项即可。
     if day == "*":
         return weekday_matches
     if weekday == "*":
@@ -156,6 +162,7 @@ def save_durable_jobs() -> None:
             if job.durable:
                 payload.append(asdict(job))
 
+        # 在同一个目录先写临时文件，写完后再替换旧存档。
         temporary = DURABLE_PATH.with_name(
             f"{DURABLE_PATH.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         )
@@ -210,7 +217,6 @@ def load_durable_jobs() -> None:
         print(f"[定时任务] 已恢复 {loaded} 条任务。")
 
 
-
 # 生成一个当前还未被使用的定时任务 ID。
 def new_cron_id() -> str:
     for _ in range(100):
@@ -263,6 +269,7 @@ def cancel_job(job_id: str) -> str:
         if job is None:
             return f"找不到定时任务 {job_id}。"
 
+        # 取消时要同时更新登记表和待交付队列，存档失败时两者一起恢复。
         previous_queue = cron_queue.copy()
         scheduled_jobs.pop(job_id)
 
@@ -320,7 +327,6 @@ def poll_due_jobs(moment: datetime) -> None:
                 print(f"[定时任务] 检查或入队失败 {job.id}：{error}")
 
 
-
 # 取出当前队列中的所有到期任务，并清空原队列。
 def consume_cron_queue() -> list[CronJob]:
     with cron_lock:
@@ -332,6 +338,7 @@ def consume_cron_queue() -> list[CronJob]:
 
 # 确认任务已交付，并在保存失败时恢复任务状态和队列。
 def acknowledge_cron_jobs(jobs: list[CronJob]) -> None:
+    # 记下任务对象和原来的交付状态，写入磁盘失败时需要恢复它们。
     changed = []
     needs_save = False
 
@@ -345,6 +352,7 @@ def acknowledge_cron_jobs(jobs: list[CronJob]) -> None:
             if job.durable:
                 needs_save = True
 
+            # 周期任务等下次触发，一次性任务从登记表移除。
             if job.recurring:
                 job.pending_delivery = False
             else:
@@ -354,6 +362,7 @@ def acknowledge_cron_jobs(jobs: list[CronJob]) -> None:
             if needs_save:
                 save_durable_jobs()
         except Exception:
+            # 请求模型期间可能又有其他任务到点，保留新任务并避免重复入队。
             queued_ids = set()
             for queued_job in cron_queue:
                 queued_ids.add(queued_job.id)
@@ -374,6 +383,7 @@ def restore_cron_jobs(jobs: list[CronJob]) -> None:
         for queued_job in cron_queue:
             queued_ids.add(queued_job.id)
 
+        # 队列被取走之后，用户可能已取消任务，以当前的登记表为准。
         for taken_job in jobs:
             job = scheduled_jobs.get(taken_job.id)
             if job is None:
@@ -415,8 +425,16 @@ def run_list_crons() -> str:
 
     lines = []
     for job in jobs:
-        frequency = "周期" if job.recurring else "一次性"
-        storage = "跨重启保留" if job.durable else "仅本次运行"
+        if job.recurring:
+            frequency = "周期"
+        else:
+            frequency = "一次性"
+
+        if job.durable:
+            storage = "跨重启保留"
+        else:
+            storage = "仅本次运行"
+
         lines.append(
             f"{job.id}：{job.cron} → {job.prompt[:60]} "
             f"[{frequency}，{storage}]"
@@ -444,14 +462,15 @@ def queue_processor_loop(
             if not has_pending_work():
                 continue
 
+            # 主线程正在处理用户提问时，本轮先跳过，下一轮再检查。
             if not agent_lock.acquire(blocking=False):
                 continue
 
             try:
+                # 从第一次检查到拿到锁之间，主线程可能已经取走了这些事件。
                 if has_pending_work():
                     run_scheduled_turn()
             finally:
                 agent_lock.release()
         except Exception as error:
             print(f"[自动回合] 检查或执行失败：{error}")
-

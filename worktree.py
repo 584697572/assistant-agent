@@ -55,7 +55,10 @@ def run_git(workdir: Path, args: list[str]) -> tuple[bool, str]:
         return True, result.stdout
 
     output = result.stderr or result.stdout
-    return False, output.strip() or f"Git 退出码：{result.returncode}"
+    error_message = output.strip()
+    if not error_message:
+        error_message = f"Git 退出码：{result.returncode}"
+    return False, error_message
 
 
 # 读取 Git 已登记的 worktree，按目录保存每条记录。
@@ -69,6 +72,7 @@ def registered_worktrees(
     entries: dict[Path, dict[str, str]] = {}
     current: dict[str, str] = {}
 
+    # Git 的 -z 输出用空字符分隔字段，遇到空字段表示这一条目录记录结束。
     for item in output.split("\0"):
         if not item:
             raw_path = current.get("worktree")
@@ -77,6 +81,7 @@ def registered_worktrees(
             current = {}
             continue
 
+        # 只按第一个空格拆分，避免把带空格的路径拆成几段。
         key, _, value = item.partition(" ")
         current[key] = value
 
@@ -175,6 +180,7 @@ def remove_git_worktree(
     if path is None:
         return False, error or f"找不到 worktree {name}。"
 
+    # 目录中可能还留有被 Git 忽略的文件，移除前也要检查这些文件。
     ok, status = run_git(path, ["status", "--porcelain", "--ignored"])
     if not ok:
         return False, f"无法检查 worktree 的文件状态：{status}"
@@ -188,5 +194,3 @@ def remove_git_worktree(
     args.append(str(path))
 
     return run_git(workdir, args)
-
-

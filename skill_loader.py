@@ -1,16 +1,17 @@
-import yaml  # PyYAML 第三方库，在这里把 SKILL.md 顶部的 YAML 解析成字典。
-from pathlib import Path  # Python 标准库，在这里用来查找和读取技能文件。
+from pathlib import Path  # 查找和读取技能目录中的文件。
 
+import yaml  # 使用 PyYAML 读取 SKILL.md 顶部的技能名称和简介。
+
+
+# 启动时扫描技能目录，先提供简介，按需返回完整的技能说明。
 class SkillLoader:
-    # 把 SKILL.md 拆成顶部的元数据字典和下面的正文。
-
     # 保存技能目录，创建空的技能字典，然后扫描目录。
     def __init__(self, skills_dir: Path):
         self.skills_dir = skills_dir
         self.skills: dict[str, dict[str, str]] = {}
         self.scan()
 
-
+    # 用两行 --- 分隔文件头和正文，文件头缺失时把全文作为正文。
     @staticmethod
     def parse_frontmatter(text: str) -> tuple[dict, str]:
         lines = text.splitlines(keepends=True)
@@ -40,7 +41,6 @@ class SkillLoader:
 
         return metadata, body
 
-    
     # 扫描技能目录，把每个技能的名称、描述和完整文件内容存进字典。
     def scan(self) -> None:
         self.skills.clear()
@@ -54,6 +54,7 @@ class SkillLoader:
             if not manifest.is_file():
                 continue
 
+            # 文件可能是链接，读取前要检查实际目标仍在技能目录中。
             if not manifest.resolve().is_relative_to(skills_root):
                 continue
 
@@ -78,6 +79,7 @@ class SkillLoader:
             if not description:
                 description = body.split("\n", 1)[0]
 
+            # 没有简介时可能取到了 Markdown 标题，去掉标题符号并合并多余空白。
             description = " ".join(description.lstrip("# ").split())
 
             self.skills[name] = {
@@ -85,7 +87,6 @@ class SkillLoader:
                 "description": description,
                 "content": content,
             }
-            
 
     # 把每个技能的名称和描述整理成一行，供系统提示词使用。
     def catalog(self) -> str:
@@ -106,5 +107,7 @@ class SkillLoader:
         if skill is not None:
             return skill["content"]
 
-        available = ", ".join(self.skills) or "无"
+        available = ", ".join(self.skills.keys())
+        if not available:
+            available = "无"
         return f"未找到技能「{name}」。可用技能：{available}"

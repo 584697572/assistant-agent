@@ -1,20 +1,37 @@
-from anthropic import Anthropic  # 标注队友使用的模型客户端。
+import threading  # 创建队友线程并检查它是否还在运行。
+from pathlib import Path  # 标注队友执行命令和读写文件的目录。
 
-from task_store import TaskStore
+from anthropic import Anthropic  # 标注队友共用的模型客户端。
 
-from hooks import execute_tool
+from task_store import TaskStore  # 认领和完成任务，查询队友当前的工作目录。
+from hooks import execute_tool  # 检查权限并执行一次工具调用。
+from tools import (
+    run_bash_command,  # 在队友线程中同步执行命令。
+    run_edit,  # 在指定文件中替换一段文字。
+    run_glob,  # 按通配符查找路径。
+    run_read,  # 读取任务目录内的文件。
+    run_write,  # 创建或覆盖任务目录内的文件。
+    SUBMIT_PLAN_TOOL,  # 告诉队友如何向主 Agent 提交计划。
+)
+from message_bus import (
+    MessageBus,  # 收发主 Agent 和各队友之间的消息。
+    is_valid_agent_name,  # 确认队友名称可以用作收件箱文件名。
+)
+from team_protocol import (
+    ProtocolState,  # 描述一条退出请求或计划审批请求。
+    new_request_id,  # 为新请求生成尚未使用的编号。
+    pending_requests,  # 按编号查询请求的发起人、接收人和处理状态。
+    team_lock,  # 保护多个线程共享的队友和请求记录。
+)
 
-from pathlib import Path  # 标注队友使用的工作目录路径。
+from agent_core import (
+    request_model,       # 向模型发送请求。
+    record_response,     # 保存模型回复并提取工具调用块。
+    execute_tool_calls,  # 批量执行工具并构建工具结果块。
+    extract_text,        # 提取模型回复中的文本内容。
+)
 
-from tools import run_bash_command, run_edit, run_glob, run_read, run_write,SUBMIT_PLAN_TOOL
-
-import threading  # 创建队友线程，并检查线程是否还在运行。
-
-from message_bus import MessageBus, is_valid_agent_name
-from team_protocol import ProtocolState, new_request_id, pending_requests, team_lock
-
-
-# 空闲队友等收件箱的时长，超时后去检查任务表。
+# 空闲队友每次等待来信的秒数，超时后再去检查任务板。
 IDLE_SCAN_INTERVAL = 2.0
 
 # 这两个名字留给 Lead 的收件箱和主 Agent 的任务身份。
@@ -23,10 +40,10 @@ RESERVED_TEAMMATE_NAMES = {"lead", "agent"}
 # 按队友名字记录已经启动的线程，用于检查同名队友是否还在运行。
 teammate_threads: dict[str, threading.Thread] = {}
 
-# 按队友名字记录它当前的计划审批状态。
+# 按队友名记录是否需要提交计划、是否仍在等待审批或已有审批结果。没有记录时无需审批。
 plan_gates: dict[str, str] = {}
 
-# 按队友名字记录当前正在审批的计划请求编号。
+# 按队友名查找本次计划的请求编号，收到回信时据此排除已过期的审批。
 plan_request_ids: dict[str, str] = {}
 
 # 按队友名记录线程状态，只存在内存中。
@@ -51,6 +68,7 @@ def send_team_message(
     return f"已向 {to} 发送消息。"
 
 
+# 每名队友有自己的对话历史和执行线程，与其他成员共用任务板和消息系统。
 class TeammateRuntime:
     # 保存队友的身份和协作对象，建立它自己的对话历史。
     def __init__(
@@ -87,7 +105,6 @@ class TeammateRuntime:
 
         self.messages = [{"role": "user", "content": first_message}]
 
-
     # 认领新任务后清掉旧计划编号，保留提交计划的要求。
     def reset_plan_for_new_assignment(self) -> None:
         with team_lock:
@@ -114,14 +131,13 @@ class TeammateRuntime:
 
             return self.tasks.complete_task(task_id, owner=self.name)
 
-
     # 以当前队友的身份发送消息。
     def send_message(self, to: str, content: str) -> str:
         return send_team_message(self.bus, self.name, to, content)
 
     # 登记队友提交的计划，并发给 Lead 审批。
     def submit_plan(self, plan: str) -> str:
-        work_version, task_id = self.tasks.current_work_identity(self.name) 
+        work_version, task_id = self.tasks.current_work_identity(self.name)
 
         with team_lock:
             if plan_gates.get(self.name) == "pending":
@@ -189,7 +205,6 @@ class TeammateRuntime:
 
         return True
 
-
     # 核对 Lead 的审批回信，更新队友的计划状态并返回通知。
     def apply_plan_response(self, message: dict) -> str | None:
         metadata = message.get("metadata", {})
@@ -201,7 +216,11 @@ class TeammateRuntime:
         if message.get("from") != "lead" or message.get("to") != self.name:
             return None
 
-        status = "approved" if approve else "rejected"
+        if approve:
+            status = "approved"
+        else:
+            status = "rejected"
+
         with team_lock:
             if plan_request_ids.get(self.name) != request_id:
                 return None
@@ -218,6 +237,7 @@ class TeammateRuntime:
             ):
                 return None
 
+            # 同一队友可能已换了任务，旧计划的回复不能授权新的任务。
             work_version, task_id = self.tasks.current_work_identity(self.name)
             if state.work_version != work_version or state.task_id != task_id:
                 return None
@@ -226,7 +246,6 @@ class TeammateRuntime:
             plan_request_ids.pop(self.name)
 
         return f"[计划审批 {status}] {message['content']}"
-
 
     # 处理队友的收件箱，收到有效的关机请求时返回 True。
     def handle_inbox(self, inbox: list[dict]) -> bool:
@@ -249,11 +268,10 @@ class TeammateRuntime:
                 notice = self.apply_plan_response(message)
                 if notice is not None:
                     work_messages.append(notice)
-                continue                
-            
-            if message_type != "message":
                 continue
 
+            if message_type != "message":
+                continue
 
             sender = message["from"]
             content = message["content"]
@@ -266,7 +284,6 @@ class TeammateRuntime:
             })
 
         return False
-
 
     # 等待消息或任务，有工作时返回 True，确认关机时返回 False。
     def wait_for_work(self) -> bool:
@@ -287,6 +304,7 @@ class TeammateRuntime:
             with team_lock:
                 waiting_for_plan = plan_gates.get(self.name) == "pending"
 
+            # 等待审批时只处理来信，不自动领取下一项任务。
             if waiting_for_plan:
                 continue
 
@@ -308,7 +326,7 @@ class TeammateRuntime:
             })
             return True
 
-    # 检查计划审批状态，通过后走原有的工具执行流程。
+    # 先按计划状态限制写文件和执行命令，再交给通用工具执行器检查权限。
     def run_tool(self, block, handlers: dict) -> str:
         if block.name in ("bash", "write_file", "edit_file"):
             with team_lock:
@@ -319,17 +337,22 @@ class TeammateRuntime:
 
         return execute_tool(block, handlers)
 
-    # 执行一轮队友的模型调用、工具处理或结果汇报。
+    # 执行一轮队友的模型请求、工具调用或结果汇报。
     def work(self, tools: list[dict], handlers: dict) -> str:
+        # 读取自己的收件箱，处理新指令、计划审批和关机请求。
         inbox = self.bus.read_inbox(self.name)
+
         if self.handle_inbox(inbox):
             return "stop"
 
+        # 将当前队友标记为工作状态。
         with team_lock:
             teammate_states[self.name] = "working"
 
+        # 请求模型，失败时向主 Agent 汇报错误。
         try:
-            response = self.client.messages.create(
+            response = request_model(
+                client=self.client,
                 model=self.model,
                 system=self.system,
                 messages=self.messages,
@@ -340,27 +363,23 @@ class TeammateRuntime:
             self.bus.send(self.name, "lead", str(error), msg_type="error")
             return "stop"
 
-        self.messages.append({"role": "assistant", "content": response.content})
+        # 保存模型回复，并提取本轮的工具调用。
+        tool_calls = record_response(self.messages, response.content)
 
-        results = []
-        text_parts = []
+        if tool_calls:
+            # 给当前队友的单次工具调用补上它自己的工具函数表。
+            def execute_one(block) -> str:
+                return self.run_tool(block, handlers)
 
-        for block in response.content:
-            if block.type == "tool_use":
-                output = self.run_tool(block, handlers)
-                results.append({
-                    "type": "tool_result",
-                    "tool_use_id": block.id,
-                    "content": output,
-                })
-            elif block.type == "text":
-                text_parts.append(block.text)
-
-        if results:
+            # 执行全部工具，将结果加入当前队友的上下文。
+            results = execute_tool_calls(tool_calls, execute_one)
             self.messages.append({"role": "user", "content": results})
+
             return "continue"
 
+        # 模型没有请求工具，准备结束本轮工作。
         with team_lock:
+            # 如果任务已经完成，释放任务分配并清除对应的计划记录。
             if self.tasks.release_completed_assignment(self.name):
                 plan_gates.pop(self.name, None)
                 plan_request_ids.pop(self.name, None)
@@ -368,18 +387,22 @@ class TeammateRuntime:
             teammate_states[self.name] = "idle"
             waiting_for_plan = plan_gates.get(self.name) == "pending"
 
+        # 如果正在等待计划审批，暂时不汇报工作结论。
         if waiting_for_plan:
-            return "idle" 
+            return "idle"
 
-        summary = "\n".join(text_parts).strip()
+        # 提取模型的最终回答，发送给主 Agent。
+        summary = extract_text(response.content).strip()
+
         if summary:
             self.bus.send(self.name, "lead", summary, msg_type="result")
 
+        # 告知主 Agent 当前队友已经空闲。
         self.bus.send(
             self.name, "lead", "等待下一项任务。", msg_type="idle_notification"
         )
-        return "idle"
 
+        return "idle"
 
     # 从现有工具表中挑出队友能用的工具，并绑定对应的处理函数。
     def build_tools(
@@ -408,13 +431,13 @@ class TeammateRuntime:
 
         return tools, handlers
 
-
     # 运行队友循环，退出时释放未完成的任务并移除线程登记。
     def run(self, all_tools: list[dict], all_handlers: dict) -> None:
         try:
             tools, handlers = self.build_tools(all_tools, all_handlers)
             state = "continue"
 
+            # continue 直接进入下一轮，idle 等待消息或任务，stop 退出线程。
             while state != "stop":
                 if state == "idle" and not self.wait_for_work():
                     break
@@ -442,7 +465,6 @@ class TeammateRuntime:
                         plan_gates.pop(self.name, None)
                         plan_request_ids.pop(self.name, None)
 
-
     # 查找队友当前使用的任务目录，尚未认领时返回提示。
     def current_cwd(self) -> tuple[Path | None, str | None]:
         cwd, error = self.tasks.assignment_cwd(self.name)
@@ -450,7 +472,6 @@ class TeammateRuntime:
             return None, "请先认领任务，再使用文件或 Shell 工具。"
 
         return cwd, error
-
 
     # 在当前任务目录同步执行 Shell 命令。
     def bash(self, command: str, run_in_background: bool = False) -> str:
@@ -467,22 +488,30 @@ class TeammateRuntime:
     # 从当前任务目录读取文件。
     def read(self, path: str, limit: int | None = None) -> str:
         cwd, error = self.current_cwd()
-        return error or run_read(path, limit=limit, cwd=cwd)
+        if error:
+            return error
+        return run_read(path, limit=limit, cwd=cwd)
 
     # 从当前任务目录解析路径并写入文件。
     def write(self, path: str, content: str) -> str:
         cwd, error = self.current_cwd()
-        return error or run_write(path, content, cwd=cwd)
+        if error:
+            return error
+        return run_write(path, content, cwd=cwd)
 
     # 从当前任务目录解析路径并编辑文件。
     def edit(self, path: str, old_text: str, new_text: str) -> str:
         cwd, error = self.current_cwd()
-        return error or run_edit(path, old_text, new_text, cwd=cwd)
+        if error:
+            return error
+        return run_edit(path, old_text, new_text, cwd=cwd)
 
     # 从当前任务目录开始查找路径。
     def glob(self, pattern: str) -> str:
         cwd, error = self.current_cwd()
-        return error or run_glob(pattern, cwd=cwd)
+        if error:
+            return error
+        return run_glob(pattern, cwd=cwd)
 
 
 # 检查队友名称，按需分配首项任务，然后启动队友线程。
@@ -511,13 +540,13 @@ def spawn_teammate_thread(
             if existing_name.casefold() == name.casefold() and existing_thread.is_alive():
                 return f"队友 {existing_name} 已在运行。"
 
+        # 先认领再启动线程，避免队友启动时首项任务已被其他队友取走。
         if task_id is not None:
             result = tasks.claim_task(task_id, owner=name)
             if not result.startswith("已认领任务 "):
                 return f"无法启动队友 {name}：{result}"
 
         try:
-
             if require_plan:
                 plan_gates[name] = "required"
                 prompt += (
@@ -614,6 +643,7 @@ def request_teammate_shutdown(bus: MessageBus, teammate: str) -> str:
 
     return f"已向 {teammate} 发出关机请求，编号为 {request_id}。"
 
+
 # 要求在线队友先提交一份工作计划。
 def request_teammate_plan(bus: MessageBus, teammate: str, task: str) -> str:
     with team_lock:
@@ -654,8 +684,15 @@ def review_teammate_plan(
         if state.work_version != work_version or state.task_id != task_id:
             return f"计划 {request_id} 对应的任务分配已经变更。"
 
+        if approve:
+            decision = "approved"
+            default_feedback = "计划已批准。"
+        else:
+            decision = "rejected"
+            default_feedback = "请修改计划后重新提交。"
+
         if not feedback:
-            feedback = "计划已批准。" if approve else "请修改计划后重新提交。"
+            feedback = default_feedback
 
         bus.send(
             "lead",
@@ -664,6 +701,7 @@ def review_teammate_plan(
             msg_type="plan_approval_response",
             metadata={"request_id": request_id, "approve": approve},
         )
-        state.status = "approved" if approve else "rejected"
+        # 回信写入队友收件箱后才更新请求表，队友读到回信时再更新自己的审批状态。
+        state.status = decision
 
     return f"计划 {request_id} 的审批结果已发给 {teammate}。"

@@ -1,28 +1,34 @@
-import subprocess
-from glob import glob
-from pathlib import Path
-from todo import TodoManager
-from skill_loader import SkillLoader
+import atexit  # 注册程序正常退出时要执行的清理函数。
+import json  # 把任务详情转换成模型可读的 JSON 文本。
+import os  # 区分操作系统，并在 POSIX 系统上向进程组发送信号。
+import signal  # 处理程序终止信号，通知命令进程退出。
+import subprocess  # 启动 Shell 并收集命令输出和退出码。
+import threading  # 保护主线程与后台线程共用的 Shell 进程集合。
+import time  # 给收到终止信号的进程留出退出时间。
+from dataclasses import asdict  # 将任务对象转成字典。
+from glob import glob  # 按通配符匹配文件和目录。
+from pathlib import Path  # 解析路径并读写文件。
 
-from task_store import TASK_ID_PATTERN,TaskStore
+from todo import TodoManager  # 更新和显示当前会话的待办清单。
+from skill_loader import SkillLoader  # 扫描技能目录并加载技能说明。
+from task_store import (
+    TASK_ID_PATTERN,  # 将任务编号的格式写入工具的参数规则。
+    TaskStore,  # 读写任务文件，管理前置依赖、负责人和工作目录。
+)
+from cron_scheduler import (
+    cancel_job,  # 按编号取消定时任务。
+    run_list_crons,  # 返回已登记的定时任务清单。
+    run_schedule_cron,  # 校验时间规则并登记任务。
+)
+from message_bus import VALID_AGENT_NAME  # 限制队友名称的长度和可用字符。
+from mcp_tools import (
+    MCP_SERVER_CONFIGS,  # 列出可以连接的服务名称。
+    connect_mcp,  # 按名称连接服务并发现它提供的工具。
+)
 
-import json  # Python 标准库，用来把任务字典转换成 JSON 字符串。
-from dataclasses import asdict  # Python 标准库函数，用来把 Task 实例转成字典。
-
-import os  # Python 标准库，用来区分 Windows 和 POSIX，并向进程组发信号。
-import signal  # Python 标准库，提供终止进程用的信号。
-import time  # Python 标准库，用来在发送终止信号后短暂等待。
-
-import atexit  # Python 标准库，用来登记程序正常退出时执行的函数。
-import threading  # Python 标准库，用锁保护主线程和后台线程共用的数据。
-
-from cron_scheduler import cancel_job, run_list_crons, run_schedule_cron
-
-from message_bus import VALID_AGENT_NAME
-
-from mcp_tools import MCP_SERVER_CONFIGS, connect_mcp
-
+# 发给模型的基础工具清单。每项包含名称、用途和参数规则，执行函数见 TOOL_HANDLERS。
 TOOLS = [
+    # 命令执行和文件操作。
     {
         "name": "bash",
         "description": "在当前工作目录执行一条 Shell 命令，返回退出码和命令输出。",
@@ -52,9 +58,9 @@ TOOLS = [
                     "description": "要读取的文件路径，例如 main.py。",
                 },
                 "limit": {
-                    "type": "integer", 
-                    "description": "最多返回的行数，省略时返回全文。"
-                }
+                    "type": "integer",
+                    "description": "最多返回的行数，省略时返回全文。",
+                },
             },
             "required": ["path"],
         },
@@ -94,7 +100,9 @@ TOOLS = [
             },
             "required": ["pattern"],
         },
-    }, 
+    },
+
+    # 会话内的待办清单、技能加载和上下文压缩。
     {
         "name": "todo_write",
         "description": "创建或更新当前会话的待办计划。每次提交完整列表。",
@@ -119,7 +127,7 @@ TOOLS = [
             },
             "required": ["todos"],
         },
-    }, 
+    },
     {
         "name": "load_skill",
         "description": "按技能名称加载对应 SKILL.md 的完整内容。",
@@ -133,7 +141,7 @@ TOOLS = [
             },
             "required": ["name"],
         },
-    }, 
+    },
     {
         "name": "compact",
         "description": "将较早的对话总结为摘要，释放上下文空间。",
@@ -142,6 +150,8 @@ TOOLS = [
             "properties": {},
         },
     },
+
+    # 持久化任务板。先创建任务得到编号，再用编号建立依赖关系。
     {
         "name": "create_task",
         "description": "创建一条任务，并返回生成的任务 ID。",
@@ -219,6 +229,8 @@ TOOLS = [
             "required": ["task_id"],
         },
     },
+
+    # 定时任务的登记、查询和取消。
     {
         "name": "schedule_cron",
         "description": "登记一个定时任务，到点后将提示词交给 Agent。",
@@ -268,7 +280,6 @@ TOOLS = [
             "required": ["job_id"],
         },
     },
-
 ]
 
 # 保存团队工具的参数定义，供 Lead 和队友按需加入各自的工具列表。
@@ -395,9 +406,31 @@ SUBMIT_PLAN_TOOL = {
 }
 
 
+# 以启动 Agent 时所在的目录作为项目根目录，文件工具默认从这里解析路径。
+WORKDIR = Path.cwd().resolve()
 
 
-# 停止这次命令启动的 Shell，POSIX 上清理它所在的进程组。
+# 根据工作目录解析文件路径，并限制队友只能访问该目录内的文件。
+def _resolve_file_path(path: str, *, cwd: Path | None = None) -> Path:
+    # 未指定任务目录时，是否允许访问项目外的文件由调用前的权限钩子判断。
+    if cwd is None:
+        return (WORKDIR / path).resolve()
+
+    if not isinstance(cwd, Path):
+        raise ValueError("工作目录必须由程序提供。")
+
+    base = cwd.resolve()
+    if not base.is_relative_to(WORKDIR):
+        raise ValueError("工作目录超出项目范围。")
+
+    file_path = (base / path).resolve()
+    if not file_path.is_relative_to(base):
+        raise ValueError(f"文件路径超出当前工作目录：{path}")
+
+    return file_path
+
+
+# 在 Windows 上停止当前 Shell，在 POSIX 系统上尝试停止这条命令所在的进程组。
 def _stop_process_group(process: subprocess.Popen) -> None:
     if os.name == "nt":
         for stop in (process.terminate, process.kill):
@@ -421,9 +454,11 @@ def _stop_process_group(process: subprocess.Popen) -> None:
         time.sleep(0.05)
 
 
+# 主线程和后台线程启动后、尚未清理的 Shell 进程，退出时需要逐个处理。
 _shell_processes: set[subprocess.Popen] = set()
-_shell_process_lock = threading.RLock()
 
+# 保护进程集合。主线程收到终止信号时，清理函数可能再次获取这把锁。
+_shell_process_lock = threading.RLock()
 
 
 # 清理退出时仍登记在集合里的 Shell 进程。
@@ -441,37 +476,48 @@ def _handle_termination_signal(signum: int, _frame) -> None:
     raise SystemExit(128 + signum)
 
 
+# 正常退出和收到终止信号都要清理仍然登记的命令。
 atexit.register(_stop_all_shell_processes)
 signal.signal(signal.SIGTERM, _handle_termination_signal)
 
+
 # 启动 Shell，读取输出，并在退出前清理这次命令的进程。
-def run_bash_command(command: str,*,cwd:Path|None=None) -> tuple[str, int | None]:
+def run_bash_command(
+    command: str, *, cwd: Path | None = None
+) -> tuple[str, int | None]:
     process = None
 
     try:
         working_dir = _resolve_file_path(".", cwd=cwd)
-        options = {} if os.name == "nt" else {"start_new_session": True}
+        options = {}
+        if os.name != "nt":
+            # 单独建立会话，后续可以按进程组清理这条命令启动的子进程。
+            options["start_new_session"] = True
+
         process = subprocess.Popen(
             command,
             shell=True,
             cwd=working_dir,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.STDOUT,  # 将错误输出合并进标准输出。
             text=True,
             errors="replace",
             **options,
         )
 
         with _shell_process_lock:
-            _shell_processes.add(process)        
+            _shell_processes.add(process)
 
         stdout, _ = process.communicate(timeout=120)
-        output = stdout.strip()[:50000] or "（无输出）"
+        output = stdout.strip()[:50000]
+        if not output:
+            output = "（无输出）"
+
         return f"退出码：{process.returncode}\n{output}", process.returncode
 
     except subprocess.TimeoutExpired:
         return "命令执行超时，最长允许执行 120 秒。", None
-    except (OSError,ValueError) as error:
+    except (OSError, ValueError) as error:
         return f"命令启动失败：{error}", None
 
     finally:
@@ -480,11 +526,10 @@ def run_bash_command(command: str,*,cwd:Path|None=None) -> tuple[str, int | None
             try:
                 process.wait(timeout=0.2)
             except subprocess.TimeoutExpired:
+                # 清理时等待超时，仍保留上面已经确定的命令结果。
                 pass
             with _shell_process_lock:
-                _shell_processes.discard(process) 
-
-          
+                _shell_processes.discard(process)
 
 
 # 同步执行 Shell 命令，并使用程序传入的工作目录。
@@ -500,29 +545,8 @@ def run_bash(
     output, _ = run_bash_command(command, cwd=cwd)
     return output
 
-#把 Agent 启动时所在的目录存到 WORKDIR，作为文件工具的起点和路径检查范围
-WORKDIR = Path.cwd().resolve()
 
-
-# 根据工作目录解析文件路径，并限制队友只能访问该目录内的文件。
-def _resolve_file_path(path: str, *, cwd: Path | None = None) -> Path:
-    if cwd is None:
-        return (WORKDIR / path).resolve()
-
-    if not isinstance(cwd, Path):
-        raise ValueError("工作目录必须由程序提供。")
-
-    base = cwd.resolve()
-    if not base.is_relative_to(WORKDIR):
-        raise ValueError("工作目录超出项目范围。")
-
-    file_path = (base / path).resolve()
-    if not file_path.is_relative_to(base):
-        raise ValueError(f"文件路径超出当前工作目录：{path}")
-
-    return file_path
-
-# 读取项目内的 UTF-8 文本文件，按需返回前几行和剩余行数。
+# 读取 UTF-8 文本文件，按需返回前几行和剩余行数。
 def run_read(path: str, limit: int | None = None, *, cwd: Path | None = None) -> str:
     try:
         file_path = _resolve_file_path(path, cwd=cwd)
@@ -542,7 +566,8 @@ def run_read(path: str, limit: int | None = None, *, cwd: Path | None = None) ->
     except (OSError, ValueError) as error:
         return f"读取文件失败：{error}"
 
-# 在项目目录内创建或覆盖 UTF-8 文本文件，返回写入结果。
+
+# 根据传入的路径创建或覆盖 UTF-8 文件，返回写入的字符数或错误说明。
 def run_write(path: str, content: str, *, cwd: Path | None = None) -> str:
     try:
         file_path = _resolve_file_path(path, cwd=cwd)
@@ -552,8 +577,9 @@ def run_write(path: str, content: str, *, cwd: Path | None = None) -> str:
     except (OSError, ValueError) as error:
         return f"写入文件失败：{error}"
 
-# 在项目内的 UTF-8 文本文件中查找原文，只替换第一次出现的位置。
-def run_edit(path: str, old_text: str, new_text: str, *, cwd: Path | None = None) ->str:
+
+# 读取 UTF-8 文件，替换第一处匹配的原文，再把修改后的完整内容写回文件。
+def run_edit(path: str, old_text: str, new_text: str, *, cwd: Path | None = None) -> str:
     if not old_text:
         return "修改失败：要查找的原文不能为空。"
 
@@ -569,6 +595,7 @@ def run_edit(path: str, old_text: str, new_text: str, *, cwd: Path | None = None
         return f"已修改 {path}。"
     except (OSError, ValueError) as error:
         return f"修改文件失败：{error}"
+
 
 # 从指定工作目录按通配符查找路径，最多返回 200 条。
 def run_glob(pattern: str, *, cwd: Path | None = None) -> str:
@@ -586,11 +613,16 @@ def run_glob(pattern: str, *, cwd: Path | None = None) -> str:
         if len(matches) > 200:
             shown.append("还有更多匹配，请缩小查找范围。")
 
-        return "\n".join(shown) if shown else "没有找到匹配的路径。"
+        if not shown:
+            return "没有找到匹配的路径。"
+        return "\n".join(shown)
     except Exception as error:
         return f"查找路径失败：{error}"
 
+
+# 当前进程的待办清单，更新时整份替换，程序退出后不保留。
 TODO = TodoManager()
+
 
 # 更新待办列表，在终端打印进度，并把同一份进度返回给模型。
 def run_todo_write(todos: list | str) -> str:
@@ -602,8 +634,12 @@ def run_todo_write(todos: list | str) -> str:
     print(f"\n当前待办\n{output}")
     return output
 
-SKILLS_DIR = WORKDIR / "skills"
-SKILL_LOADER = SkillLoader(SKILLS_DIR)
+
+SKILLS_DIR = WORKDIR / "skills"  # 每个技能在这个目录下拥有自己的子目录。
+SKILL_LOADER = SkillLoader(SKILLS_DIR)  # 启动时扫描技能，之后按名称返回技能说明。
+
+TASKS_DIR = WORKDIR / ".tasks"  # 每个任务在此目录中保存为一个 JSON 文件。
+TASKS = TaskStore(TASKS_DIR, WORKDIR)  # 主 Agent 和队友共用的任务板。
 
 
 # 创建任务，并把新任务的 ID 和标题返回给模型。
@@ -616,7 +652,9 @@ def run_create_task(subject: str, description: str = "") -> str:
 # 为任务添加前置依赖，并返回更新后的依赖列表。
 def run_update_task(task_id: str, addBlockedBy: list[str]) -> str:
     task = TASKS.update_dependencies(task_id, addBlockedBy)
-    dependencies = ", ".join(task.blockedBy) or "（无）"
+    dependencies = ", ".join(task.blockedBy)
+    if not dependencies:
+        dependencies = "（无）"
     print(f"[更新依赖] {task.subject}，前置任务：{dependencies}")
     return f"已更新任务 {task.id}，前置任务：{dependencies}"
 
@@ -644,9 +682,9 @@ def run_list_tasks() -> str:
         if task.blockedBy:
             dependencies = ", ".join(task.blockedBy)
             line += f" [前置任务：{dependencies}]"
-            
+
         if task.worktree:
-            line += f" [worktree：{task.worktree}]"       
+            line += f" [worktree：{task.worktree}]"
 
         lines.append(line)
 
@@ -669,9 +707,7 @@ def run_complete_task(task_id: str) -> str:
     return TASKS.complete_task(task_id, owner="agent")
 
 
-TASKS_DIR = WORKDIR / ".tasks"
-TASKS = TaskStore(TASKS_DIR, WORKDIR)
-
+# 用工具名查找执行函数。主 Agent 在 agent_loop 中另外处理后台命令、压缩和委派。
 TOOL_HANDLERS = {
     "bash": run_bash,
     "read_file": run_read,
