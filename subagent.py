@@ -1,6 +1,8 @@
 import os  # Python 标准库，在这里用 os.name 判断是否为 Windows。
 
 from agent_core import (
+    AgentBudget,         # 管理子 Agent 的请求次数和 Token 消耗。
+    BudgetExceeded,      # 捕获执行预算耗尽的异常。
     request_model,       # 向模型发送请求。
     record_response,     # 保存模型回复并提取工具调用块。
     execute_tool_calls,  # 批量执行工具并构建工具结果块。
@@ -55,16 +57,24 @@ def run_subagent(prompt: str, client, model: str) -> str:
     # 子 Agent 拥有独立的上下文。
     messages = [{"role": "user", "content": prompt}]
 
-    for _ in range(30):
-        # 请求模型。
-        response = request_model(
-            client=client,
-            model=model,
-            system=SUB_SYSTEM,
-            messages=messages,
-            tools=SUB_TOOLS,
-            max_tokens=8000,
-        )
+    # 每次启动子 Agent 时创建独立预算，本次任务的所有轮次共用。
+    budget = AgentBudget()
+
+    while True:
+        # 请求模型，预算耗尽时结束子任务并向主 Agent 汇报。
+        try:
+            response = request_model(
+                client=client,
+                model=model,
+                system=SUB_SYSTEM,
+                messages=messages,
+                tools=SUB_TOOLS,
+                max_tokens=8000,
+                budget=budget,
+            )
+        except BudgetExceeded as error:
+            print(f"[子 Agent] {error}")
+            return f"子 Agent 未给出最终结论。{error}"
 
         # 保存模型回复，并提取本轮的工具调用。
         tool_calls = record_response(messages, response.content)
@@ -92,8 +102,6 @@ def run_subagent(prompt: str, client, model: str) -> str:
 
         return conclusion
 
-    print("[子 Agent] 已达到轮数上限")
-    return "子 Agent 在 30 轮内没有给出最终回答。"
 
 
 # 告诉主 Agent 如何把一项子任务交给子 Agent。

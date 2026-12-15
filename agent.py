@@ -50,6 +50,8 @@ from mcp_tools import (
 )
 
 from agent_core import (
+    AgentBudget,          # 管理主 Agent 的执行预算。
+    BudgetExceeded,       # 捕获执行预算耗尽的异常。
     request_model,        # 向模型发送请求。
     is_context_too_long,  # 判断是否发生上下文超限错误。
     record_response,      # 保存模型回复并提取工具调用块。
@@ -225,7 +227,8 @@ def agent_loop(
     )
 
     parent_tools, parent_handlers = _build_agent_tools(client)
-    round_number = 0
+    # 本次用户提问或自动事件共用一份执行预算。
+    budget = AgentBudget()
     rounds_since_todo = 0
     reactive_retries = 0
 
@@ -234,8 +237,14 @@ def agent_loop(
     system_prompt = build_system(SYSTEM, relevant_memories)
     max_tokens = DEFAULT_MAX_TOKENS
 
-    while True:
-        round_number += 1
+
+    # 请求次数耗尽后直接结束循环，避免继续收取后台通知和压缩上下文。
+    while budget.requests < budget.max_requests:
+        round_number = budget.requests + 1
+
+        # 判断本轮结束后是否还有足够的请求次数进行重试。
+        can_retry = round_number < budget.max_requests
+
         print(f"----------第{round_number}轮----------")
 
         # 先加入新通知再压缩。切片赋值保留调用方持有的 messages 列表。
@@ -259,15 +268,26 @@ def agent_loop(
                 messages=messages,
                 tools=round_tools,
                 max_tokens=max_tokens,
+                budget=budget,
             )
             reactive_retries = 0
 
-        except Exception as error:
-            # 不同服务的输入超限报错用词不同，只对识别出的错误压缩历史并重试。
+        # 累计 Token 等执行预算耗尽时，结束本次循环。
+        except BudgetExceeded:
+            break
 
+
+        except Exception as error:
+            
+            # 不同服务的输入超限报错用词不同，只对识别出的错误压缩历史并重试。
             too_long = is_context_too_long(error)
 
             if too_long and reactive_retries < MAX_REACTIVE_RETRIES:
+
+                # 已经没有下一次请求额度，无需再压缩历史进行重试。
+                if not can_retry:
+                    break
+
                 print("[输入过长，压缩历史后重试]")
                 messages[:] = compactor.reactive_compact(
                     messages, active_request
@@ -290,7 +310,7 @@ def agent_loop(
         content_blocks = response.content
 
         if response.stop_reason == "max_tokens":
-            if max_tokens == DEFAULT_MAX_TOKENS:
+            if max_tokens == DEFAULT_MAX_TOKENS and can_retry:
                 max_tokens = RETRY_MAX_TOKENS
                 print(f"[输出达到上限，使用 {max_tokens} token 重试]")
                 continue
@@ -373,3 +393,14 @@ def agent_loop(
 
         if compact_requested:
             messages[:] = compactor.compact_history(messages, active_request)
+
+    # 预算耗尽时，清理已经完成的任务绑定。
+    TASKS.release_completed_assignment("agent")
+
+    # 将预算耗尽的提示写入对话历史，交给 main.py 统一打印。
+    notice = TextBlock(
+        type="text",
+        text=f"[主 Agent] 本次执行预算已用完，已请求模型 {budget.requests} 次。已停止本次处理。",
+    )
+
+    record_response(messages, [notice])

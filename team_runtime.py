@@ -25,6 +25,7 @@ from team_protocol import (
 )
 
 from agent_core import (
+    AgentBudget,         # 管理当前队友的请求次数和 Token 消耗。
     request_model,       # 向模型发送请求。
     record_response,     # 保存模型回复并提取工具调用块。
     execute_tool_calls,  # 批量执行工具并构建工具结果块。
@@ -87,6 +88,9 @@ class TeammateRuntime:
         self.model = model
         self.bus = bus
         self.tasks = tasks
+        
+        # 每名队友拥有独立的执行预算。
+        self.budget = AgentBudget()
 
         self.system = (
             f"你是团队成员 {name}，角色是{role}。"
@@ -105,10 +109,13 @@ class TeammateRuntime:
 
         self.messages = [{"role": "user", "content": first_message}]
 
-    # 认领新任务后清掉旧计划编号，保留提交计划的要求。
-    def reset_plan_for_new_assignment(self) -> None:
+    # 成功认领新任务后，重置执行预算，并清除上一项任务的计划记录。
+    def reset_for_new_assignment(self) -> None:
+        self.budget = AgentBudget()
+
         with team_lock:
             gate = plan_gates.get(self.name, "not_required")
+
             if gate != "not_required":
                 plan_gates[self.name] = "required"
 
@@ -118,7 +125,7 @@ class TeammateRuntime:
     def claim(self, task_id: str) -> str:
         result = self.tasks.claim_task(task_id, owner=self.name)
         if result.startswith("已认领任务 "):
-            self.reset_plan_for_new_assignment()
+            self.reset_for_new_assignment()
 
         return result
 
@@ -314,7 +321,7 @@ class TeammateRuntime:
             if task is None:
                 task = self.tasks.claim_next_task(self.name)
                 if task is not None:
-                    self.reset_plan_for_new_assignment()
+                    self.reset_for_new_assignment()
                 action = "自动认领任务"
 
             if task is None:
@@ -358,6 +365,7 @@ class TeammateRuntime:
                 messages=self.messages,
                 tools=tools,
                 max_tokens=8000,
+                budget=self.budget,
             )
         except Exception as error:
             self.bus.send(self.name, "lead", str(error), msg_type="error")
@@ -381,6 +389,7 @@ class TeammateRuntime:
         with team_lock:
             # 如果任务已经完成，释放任务分配并清除对应的计划记录。
             if self.tasks.release_completed_assignment(self.name):
+                self.budget = AgentBudget()
                 plan_gates.pop(self.name, None)
                 plan_request_ids.pop(self.name, None)
 
