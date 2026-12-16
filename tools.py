@@ -25,6 +25,7 @@ from mcp_tools import (
     MCP_SERVER_CONFIGS,  # 列出可以连接的服务名称。
     connect_mcp,  # 按名称连接服务并发现它提供的工具。
 )
+from copy import deepcopy  # 深拷贝嵌套字典，修改副本时不会影响原始工具定义。
 
 # 发给模型的基础工具清单。每项包含名称、用途和参数规则，执行函数见 TOOL_HANDLERS。
 TOOLS = [
@@ -281,6 +282,27 @@ TOOLS = [
         },
     },
 ]
+
+
+
+# 告诉主 Agent 如何把一项子任务交给子 Agent。
+TASK_TOOL = {
+    "name": "task",
+    "description": "用独立的对话历史执行一项子任务，并返回最终文字结论。",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "prompt": {
+                "type": "string",
+                "minLength": 1,
+                "description": "交给子 Agent 的完整任务说明，写清目标和需要返回的结论。",
+            },
+        },
+        "required": ["prompt"],
+    },
+}
+
+
 
 # 保存团队工具的参数定义，供 Lead 和队友按需加入各自的工具列表。
 TEAM_TOOLS = [
@@ -746,3 +768,27 @@ if MCP_SERVER_CONFIGS:
         },
     })
     TOOL_HANDLERS["connect_mcp"] = connect_mcp
+
+# 主 Agent 的固定工具定义，已连接的 MCP 服务提供的工具在每轮请求前单独加入。
+LEAD_TOOLS = TOOLS + [TASK_TOOL] + TEAM_TOOLS
+
+
+# 根据子 Agent 或队友的工具函数表，选出要发给模型的工具定义。
+def select_worker_tools(handlers: dict) -> list[dict]:
+    selected = []
+    candidates = TOOLS + TEAM_TOOLS + [SUBMIT_PLAN_TOOL]
+
+    for tool in candidates:
+        name = tool["name"]
+
+        if name not in handlers:
+            continue
+
+        # 子 Agent 和队友只支持同步命令，复制后再改，保留主 Agent 的后台参数。
+        if name == "bash":
+            tool = deepcopy(tool)
+            del tool["input_schema"]["properties"]["run_in_background"]
+
+        selected.append(tool)
+
+    return selected

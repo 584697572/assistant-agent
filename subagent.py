@@ -14,24 +14,23 @@ from hooks import (
     trigger_hooks,  # 返回结论前检查是否有后续要求。
 )
 from tools import (
-    TOOLS,  # 从主 Agent 的工具定义中筛出子 Agent 可用的部分。
-    TOOL_HANDLERS,  # 根据工具名取得对应的执行函数。
-    WORKDIR,  # 告诉子 Agent 当前的工作目录。
+    TOOL_HANDLERS,  # 从公共工具表中取出子 Agent 能使用的函数。
+    WORKDIR,  # 在系统提示词中说明当前工作目录。
+    select_worker_tools,  # 根据工具函数表生成发给模型的工具清单。
 )
 
 
-# 子 Agent 只使用这五种基础工具，不能再次委派子任务。
+# 子 Agent 只允许使用这五个工具。
 BASE_TOOL_NAMES = ("bash", "read_file", "write_file", "edit_file", "glob")
 
-SUB_TOOLS = []  # 发送给子 Agent 模型的工具定义。
-SUB_HANDLERS = {}  # 由程序查找并执行的工具函数，键是工具名。
+# 保存子 Agent 能调用的工具名称和对应函数。
+SUB_HANDLERS = {}
 
-# 同时登记定义和函数，保证模型看到的工具都有对应的执行入口。
-for tool in TOOLS:  # 每次取出一个工具的完整定义。
-    name = tool["name"]  # 用名称筛选工具并查找对应的执行函数。
-    if name in BASE_TOOL_NAMES:
-        SUB_TOOLS.append(tool)
-        SUB_HANDLERS[name] = TOOL_HANDLERS[name]
+for name in BASE_TOOL_NAMES:
+    SUB_HANDLERS[name] = TOOL_HANDLERS[name]
+
+# 生成发给子 Agent 模型的工具定义，隐藏后台执行参数。
+SUB_TOOLS = select_worker_tools(SUB_HANDLERS)
 
 # 根据操作系统选择要告诉子 Agent 的 Shell 语法。
 if os.name == "nt":
@@ -103,20 +102,3 @@ def run_subagent(prompt: str, client, model: str) -> str:
         return conclusion
 
 
-
-# 告诉主 Agent 如何把一项子任务交给子 Agent。
-TASK_TOOL = {
-    "name": "task",
-    "description": "用独立的对话历史执行一项子任务，并返回最终文字结论。",
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "prompt": {
-                "type": "string",
-                "minLength": 1,
-                "description": "交给子 Agent 的完整任务说明，写清目标和需要返回的结论。",
-            },
-        },
-        "required": ["prompt"],
-    },
-}

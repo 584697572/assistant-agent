@@ -11,7 +11,8 @@ from tools import (
     run_glob,  # 按通配符查找路径。
     run_read,  # 读取任务目录内的文件。
     run_write,  # 创建或覆盖任务目录内的文件。
-    SUBMIT_PLAN_TOOL,  # 告诉队友如何向主 Agent 提交计划。
+    run_list_tasks,  # 读取共享任务板，列出任务及其状态。
+    select_worker_tools,  # 根据队友的工具函数表筛选工具定义。
 )
 from message_bus import (
     MessageBus,  # 收发主 Agent 和各队友之间的消息。
@@ -413,14 +414,10 @@ class TeammateRuntime:
 
         return "idle"
 
-    # 从现有工具表中挑出队友能用的工具，并绑定对应的处理函数。
-    def build_tools(
-        self,
-        all_tools: list[dict],
-        all_handlers: dict,
-    ) -> tuple[list[dict], dict]:
+    # 建立队友的工具函数表，并筛选对应的工具定义。
+    def build_tools(self) -> tuple[list[dict], dict]:
         handlers = {
-            "list_tasks": all_handlers["list_tasks"],
+            "list_tasks": run_list_tasks,
             "claim_task": self.claim,
             "complete_task": self.complete,
             "bash": self.bash,
@@ -432,18 +429,13 @@ class TeammateRuntime:
             "submit_plan": self.submit_plan,
         }
 
-        tools = []
-        for tool in all_tools:
-            if tool["name"] in handlers:
-                tools.append(tool)
-        tools.append(SUBMIT_PLAN_TOOL)
-
+        tools = select_worker_tools(handlers)
         return tools, handlers
 
     # 运行队友循环，退出时释放未完成的任务并移除线程登记。
-    def run(self, all_tools: list[dict], all_handlers: dict) -> None:
+    def run(self) -> None:
         try:
-            tools, handlers = self.build_tools(all_tools, all_handlers)
+            tools, handlers = self.build_tools()
             state = "continue"
 
             # continue 直接进入下一轮，idle 等待消息或任务，stop 退出线程。
@@ -483,10 +475,7 @@ class TeammateRuntime:
         return cwd, error
 
     # 在当前任务目录同步执行 Shell 命令。
-    def bash(self, command: str, run_in_background: bool = False) -> str:
-        if run_in_background:
-            return "队友在自己的线程里同步执行 Shell。请将 run_in_background 设为 false。"
-
+    def bash(self, command: str) -> str:
         cwd, error = self.current_cwd()
         if error is not None:
             return error
@@ -533,8 +522,6 @@ def spawn_teammate_thread(
     model: str,
     bus: MessageBus,
     tasks: TaskStore,
-    all_tools: list[dict],
-    all_handlers: dict,
     task_id: str | None = None,
     require_plan: bool = False,
 ) -> str:
@@ -575,7 +562,6 @@ def spawn_teammate_thread(
             )
             thread = threading.Thread(
                 target=runtime.run,
-                args=(all_tools, all_handlers),
                 name=f"teammate-{name}",
                 daemon=True,
             )

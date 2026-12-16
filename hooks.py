@@ -26,23 +26,33 @@ def trigger_hooks(event: str, *args):
     return None
 
 
-# 检查权限、执行指定工具，并触发工具执行后的钩子。
-def execute_tool(block, handlers: dict) -> str:
+# 检查单个工具的权限，调用对应的处理函数，并触发执行后的钩子。
+def execute_tool(block, handlers: dict, *, call_handler=None) -> str:
+    # 权限未通过时直接返回原因，不执行工具。
     blocked = trigger_hooks("PreToolUse", block)
     if blocked:
         return str(blocked)
 
+    # 从当前 Agent 可用的工具中查找处理函数。
     handler = handlers.get(block.name)
 
     try:
         if handler is None:
             output = f"未知工具：{block.name}"
-        else:
+
+        elif call_handler is None:
+            # 默认使用模型提供的参数调用工具。
             output = handler(**block.input)
+
+        else:
+            # 由调用方决定如何执行已找到的工具，例如指定工作目录。
+            output = call_handler(block, handler)
+
     except Exception as error:
         output = f"工具执行失败：{error}"
 
     trigger_hooks("PostToolUse", block, output)
+
     return str(output)
 
 

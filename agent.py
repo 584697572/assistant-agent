@@ -5,11 +5,13 @@ from anthropic import Anthropic  # 使用兼容 Anthropic 消息协议的客户�
 from anthropic.types import TextBlock  # 用 SDK 的文本块向对话追加输出截断提示。
 from dotenv import load_dotenv  # 将项目 .env 中的配置加载到环境变量。
 
-from hooks import trigger_hooks  # 在工具执行前后及对话结束前触发回调。
-from subagent import (
-    TASK_TOOL,  # 让模型知道如何委派子任务。
-    run_subagent,  # 使用独立的对话历史执行子任务。
+from hooks import (
+    execute_tool,   # 统一执行单个工具，处理权限、异常和执行后的钩子。
+    trigger_hooks,  # 在主 Agent 准备结束时触发 Stop 钩子。
 )
+
+from subagent import run_subagent  # 使用独立的对话历史执行子任务。
+
 from context_compactor import ContextCompactor  # 控制历史长度，必要时生成摘要。
 from background import (
     BackgroundManager,  # 管理后台命令及其结果。
@@ -19,8 +21,7 @@ from background import (
 from tools import (
     SKILL_LOADER,  # 把可用技能的名称和简介加入提示词。
     TASKS,  # 查询主 Agent 的任务目录，释放已完成的任务。
-    TEAM_TOOLS,  # 主 Agent 管理队友时可用的工具定义。
-    TOOLS,  # 提交给模型的基础工具定义。
+    LEAD_TOOLS,  # 主 Agent 的固定工具定义。
     TOOL_HANDLERS,  # 按工具名查找实际执行的函数。
     WORKDIR,  # 存放对话归档、工具输出和团队收件箱的项目根目录。
     run_bash_command,  # 执行后台命令并返回输出和退出码。
@@ -57,6 +58,8 @@ from agent_core import (
     record_response,      # 保存模型回复并提取工具调用块。
     execute_tool_calls,   # 批量执行工具并构建工具结果块。
 )
+
+from functools import partial  # 预先填好函数的部分参数，调用时再传入其余参数。
 
 DEFAULT_MAX_TOKENS = 8000  # 每次模型请求默认使用的输出预算。
 RETRY_MAX_TOKENS = 16000  # 输出被截断后重试一次时使用的预算。
@@ -124,95 +127,78 @@ def lead_tool_cwd() -> tuple[Path | None, str | None]:
     return cwd, error
 
 
-# 组装主 Agent 的固定工具和处理函数。动态发现的 MCP 工具留到每次请求前再加入。
-def _build_agent_tools(client: Anthropic) -> tuple[list[dict], dict]:
-    parent_tools = TOOLS + [TASK_TOOL] + TEAM_TOOLS
+# 建立主 Agent 的工具函数表，为需要运行环境的工具补充固定参数。
+def _build_agent_handlers(client: Anthropic) -> dict:
 
     # 把主 Agent 收到的子任务交给子 Agent，复用当前客户端和模型。
     def run_task(prompt: str) -> str:
         return run_subagent(prompt, client, MODEL)
 
-    # 用当前客户端和共享任务表启动一个队友。
-    def run_spawn_teammate(
-        name: str,
-        role: str,
-        prompt: str,
-        task_id: str | None = None,
-        require_plan: bool = False,
-    ) -> str:
+    # 补充主 Agent 管理的固定参数，将模型提供的任务参数传给队友启动函数。
+    def run_spawn_teammate(**tool_args) -> str:
         return spawn_teammate_thread(
-            name=name,
-            role=role,
-            prompt=prompt,
             client=client,
             model=MODEL,
             bus=TEAM_BUS,
             tasks=TASKS,
-            all_tools=parent_tools,
-            all_handlers=TOOL_HANDLERS,
-            task_id=task_id,
-            require_plan=require_plan,
+            **tool_args,
         )
 
-    # 以 Lead 的身份向队友发送消息。
-    def run_send_message(to: str, content: str) -> str:
-        return send_team_message(TEAM_BUS, "lead", to, content)
-
-    # 使用 Lead 的团队消息总线，向指定队友发出关机请求。
-    def run_request_shutdown(teammate: str) -> str:
-        return request_teammate_shutdown(TEAM_BUS, teammate)
-
-    # 通过共享收件箱，要求指定队友提交工作计划。
-    def run_request_plan(teammate: str, task: str) -> str:
-        return request_teammate_plan(TEAM_BUS, teammate, task)
-
-    # 核对计划所对应的任务分配，并发回 Lead 的审批结果。
-    def run_review_plan(
-        request_id: str,
-        approve: bool,
-        feedback: str = "",
-    ) -> str:
-        return review_teammate_plan(TEAM_BUS, TASKS, request_id, approve, feedback)
-
-    # 复制基础工具的处理函数，再登记需要使用当前客户端或团队收件箱的工具。
+    # 复制公共工具表，避免修改子 Agent 也会用到的原始字典。
     parent_handlers = TOOL_HANDLERS.copy()
     parent_handlers["task"] = run_task
     parent_handlers["spawn_teammate"] = run_spawn_teammate
     parent_handlers["list_teammates"] = run_list_teammates
-    parent_handlers["send_message"] = run_send_message
-    parent_handlers["request_shutdown"] = run_request_shutdown
-    parent_handlers["request_plan"] = run_request_plan
-    parent_handlers["review_plan"] = run_review_plan
 
-    return parent_tools, parent_handlers
+    # 提前填好团队收件箱、发送者或任务板，模型只需提供本次操作的参数。
+    parent_handlers["send_message"] = partial(send_team_message, TEAM_BUS, "lead")
+    parent_handlers["request_shutdown"] = partial(request_teammate_shutdown, TEAM_BUS)
+    parent_handlers["request_plan"] = partial(request_teammate_plan, TEAM_BUS)
+    parent_handlers["review_plan"] = partial(review_teammate_plan, TEAM_BUS, TASKS)
+
+    return parent_handlers
 
 
-# 执行已通过权限检查的主 Agent 工具，返回本次结果或后台任务的启动通知。
-def _execute_agent_tool(block, handlers: dict) -> str:
-    handler = handlers.get(block.name)
+# 执行主 Agent 本轮的工具，返回工具结果、是否使用待办工具、是否请求压缩。
+def _run_agent_tools(tool_calls: list, handlers: dict) -> tuple[list, bool, bool]:
+    used_todo = False
+    compact_requested = False
 
-    try:
-        # 只有文件和 Shell 工具需要跟随主 Agent 当前认领的任务目录。
-        cwd = None
-        if block.name in ("bash", "read_file", "write_file", "edit_file", "glob"):
-            cwd, cwd_error = lead_tool_cwd()
-            if cwd_error is not None:
-                return cwd_error
+    # 权限通过后，按主 Agent 的工作目录和后台执行规则调用工具。
+    def call_agent_handler(block, handler) -> str:
+        nonlocal used_todo
 
-        # 后台命令立即返回任务编号，后续轮次再收取命令输出。
+        # 只有通过权限检查并找到处理函数，才算尝试更新待办。
+        if block.name == "todo_write":
+            used_todo = True
+
+        # 只有文件工具和 Shell 命令需要查询当前任务的工作目录。
+        if block.name not in ("bash", "read_file", "write_file", "edit_file", "glob"):
+            return handler(**block.input)
+
+        cwd, error = lead_tool_cwd()
+        if error is not None:
+            return error
+
+        # 后台命令立即返回任务编号。
         if should_run_background(block.name, block.input):
             task_id = BACKGROUND.start(block, cwd=cwd)
             return f"后台任务 {task_id} 已启动，结果会在之后的轮次通知。"
 
-        if handler is None:
-            return f"未知工具：{block.name}"
+        return handler(**block.input, cwd=cwd)
 
-        # 把模型提供的参数字典按参数名传入工具，工作目录由程序额外指定。
-        if cwd is not None:
-            return handler(**block.input, cwd=cwd)
-        return handler(**block.input)
-    except Exception as error:
-        return f"工具执行失败：{error}"
+    # 先记录压缩请求，其他工具交给公共入口执行。
+    def execute_one(block) -> str:
+        nonlocal compact_requested
+
+        if block.name == "compact":
+            compact_requested = True
+            return "已记录压缩请求，本批工具执行完后压缩历史。"
+
+        return execute_tool(block, handlers, call_handler=call_agent_handler)
+
+    results = execute_tool_calls(tool_calls, execute_one)
+    return results, used_todo, compact_requested
 
 
 # 处理一次用户提问或自动事件，反复请求模型、执行工具，并把结果写回同一份历史。
@@ -226,7 +212,7 @@ def agent_loop(
         client, MODEL, TRANSCRIPT_DIR, TOOL_RESULTS_DIR
     )
 
-    parent_tools, parent_handlers = _build_agent_tools(client)
+    parent_handlers = _build_agent_handlers(client)
     # 本次用户提问或自动事件共用一份执行预算。
     budget = AgentBudget()
     rounds_since_todo = 0
@@ -254,7 +240,7 @@ def agent_loop(
         try:
             # 上一轮可能刚连接了 MCP 服务，每次请求前重新收集可用工具。
             round_tools, round_handlers = assemble_tool_pool(
-                parent_tools, parent_handlers
+                LEAD_TOOLS, parent_handlers
             )
 
             round_system = system_prompt
@@ -344,37 +330,10 @@ def agent_loop(
                 consolidate_memories(client, MODEL)
             return
 
-        # 记录本轮是否执行了待办工具，以及是否收到压缩请求。
-        used_todo = False
-        compact_requested = False
-
-        # 执行主 Agent 的单个工具，处理压缩请求、权限检查和工具钩子。
-        def execute_one(block) -> str:
-            nonlocal used_todo, compact_requested
-
-            # 压缩需要等本批工具全部执行完毕后再进行。
-            if block.name == "compact":
-                compact_requested = True
-                return "已记录压缩请求，本批工具执行完后压缩历史。"
-
-            # 执行工具前检查权限。
-            blocked = trigger_hooks("PreToolUse", block)
-
-            if blocked:
-                return str(blocked)
-
-            # 执行工具，并触发执行后的钩子。
-            output = _execute_agent_tool(block, round_handlers)
-            trigger_hooks("PostToolUse", block, output)
-
-            # 记录本轮是否使用了待办工具。
-            if block.name == "todo_write":
-                used_todo = True
-
-            return output
-
-        # 批量执行本轮工具，并构建对应的工具结果块。
-        results = execute_tool_calls(tool_calls, execute_one)
+        # 执行本轮工具，取回结果和两个状态标记。
+        results, used_todo, compact_requested = _run_agent_tools(
+            tool_calls, round_handlers
+        )
 
         if used_todo:
             rounds_since_todo = 0
