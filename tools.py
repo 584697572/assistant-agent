@@ -304,6 +304,29 @@ TASK_TOOL = {
 
 
 
+# 告诉主 Agent 何时检索本地知识库，以及需要提供什么参数。
+KNOWLEDGE_TOOL = {
+    "name": "search_knowledge",
+    "description": (
+        "当用户要求查阅本地知识库，或需要依据知识库中的资料回答时使用。"
+        "返回相关原文、文件来源、可用的页码和证据是否充分的判断。"
+        "回答时引用来源，证据不足时说明缺少哪些信息。"
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "minLength": 1,
+                "description": "需要查证的完整问题，保留关键术语和所有子问题。",
+            },
+        },
+        "required": ["query"],
+        "additionalProperties": False,
+    },
+}
+
+
 # 保存团队工具的参数定义，供 Lead 和队友按需加入各自的工具列表。
 TEAM_TOOLS = [
     {
@@ -770,7 +793,7 @@ if MCP_SERVER_CONFIGS:
     TOOL_HANDLERS["connect_mcp"] = connect_mcp
 
 # 主 Agent 的固定工具定义，已连接的 MCP 服务提供的工具在每轮请求前单独加入。
-LEAD_TOOLS = TOOLS + [TASK_TOOL] + TEAM_TOOLS
+LEAD_TOOLS = TOOLS + [TASK_TOOL, KNOWLEDGE_TOOL] + TEAM_TOOLS
 
 
 # 根据子 Agent 或队友的工具函数表，选出要发给模型的工具定义。

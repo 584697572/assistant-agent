@@ -10,7 +10,7 @@ class BudgetExceeded(Exception):
 @dataclass
 class AgentBudget:
     # 预算配置。
-    max_requests: int = 30             # 最多允许请求模型的次数。
+    max_requests: int = 50             # 最多允许请求模型的次数。
     max_total_tokens: int | None = None  # 累计 Token 上限，None 表示不限制。
 
     # 实际消耗。
