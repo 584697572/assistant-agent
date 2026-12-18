@@ -30,6 +30,10 @@ from mcp_tools import (
 
 from agent_core import extract_text  # 从模型回复中提取最终文本。
 
+from context_snapshot import (
+    load_context_snapshot,  # 启动时恢复上次保存的上下文。
+    save_context_snapshot,  # 每次回合结束后保存当前上下文。
+)
 
 # 检查到期任务、团队来信和后台命令结果，判断是否需要自动启动一轮对话。
 def has_pending_agent_work() -> bool:
@@ -82,6 +86,12 @@ def run_agent_turn(messages: list, client, question: str | None = None) -> None:
                 messages.append({"role": "user", "content": incoming_request})
             restore_cron_jobs(waiting_for_ack)
 
+    # 主 Agent 正常完成本次回合后，保存最新上下文。
+    try:
+        save_context_snapshot(messages)
+    except (OSError, TypeError, ValueError) as error:
+        print(f"[上下文] 快照保存失败：{error}")
+
     # 提取主 Agent 的最终回答并打印到终端。
     answer = extract_text(messages[-1]["content"])
 
@@ -115,7 +125,17 @@ def handle_worktree_command(question: str) -> bool:
 # 启动终端、事件处理线程和定时调度线程，退出时通知线程停止并关闭 MCP 连接。
 def main() -> None:
     client = create_client()
-    messages = []
+
+    # 启动时恢复上次保存的上下文。
+    try:
+        messages = load_context_snapshot()
+    except (OSError, ValueError) as error:
+        print(f"[上下文] 快照读取失败，已停止启动：{error}")
+        return
+
+    if messages:
+        print(f"[上下文] 已恢复 {len(messages)} 条消息。")
+
     # 用户输入和自动事件共用同一份历史，每次只允许一个线程运行主 Agent。
     agent_lock = threading.Lock()
     stop_event = threading.Event()

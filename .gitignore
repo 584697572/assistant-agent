@@ -16,5 +16,7 @@ __pycache__/
 # RAG 索引和向量缓存
 /.rag_cache/
 
-# 上下文恢复快照
+# 上下文恢复快照及其临时文件
 /.context.json
+/.context.json.tmp
+
