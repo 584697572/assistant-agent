@@ -1,7 +1,4 @@
-import json  # 序列化消息，估算历史长度并保存对话记录。
-import re  # 清理工具结果文件名，并识别历史归档提示。
-import uuid  # 为每次归档生成不易重复的文件名。
-from pathlib import Path  # 检查归档路径，读写历史消息和工具输出。
+import json  # 序列化消息，估算上下文长度并构建摘要内容。
 
 
 # 在发送请求前缩短对话历史，并在服务端拒绝过长输入时尝试补救。
@@ -13,14 +10,10 @@ class ContextCompactor:
     SUMMARY_INPUT_CHAR_LIMIT = 80000  # 摘要请求最多摘取 8 万字符的历史原文。
     KEEP_RECENT_MESSAGES = 5  # 收到输入过长错误后，优先保留最近 5 条原消息。
 
-    # 保存摘要请求所需的客户端、模型名和两个存档目录。
-    def __init__(
-        self, llm_client, model: str, transcript_dir: Path, tool_results_dir: Path
-    ):
+    # 保存生成上下文摘要所需的模型客户端和模型名称。
+    def __init__(self, llm_client, model: str):
         self.client = llm_client
         self.model = model
-        self.transcript_dir = transcript_dir
-        self.tool_results_dir = tool_results_dir
 
     # 把消息列表转换成 JSON 字符串，并返回字符串的字符数。
     @staticmethod
@@ -94,82 +87,39 @@ class ContextCompactor:
 
         return positions
 
-    # 把当前消息逐条写入 JSONL 文件，并返回文件路径。
-    def write_transcript(self, messages: list) -> Path:
-        self.transcript_dir.mkdir(parents=True, exist_ok=True)
-        path = self.transcript_dir / f"transcript_{uuid.uuid4().hex}.jsonl"
 
-        with path.open("x", encoding="utf-8") as transcript:
-            for message in messages:
-                line = json.dumps(message, default=str, ensure_ascii=False)
-                transcript.write(line + "\n")
+    # 把工具结果缩短为原文读取提示和可选的预览，返回实际减少的字符数。
+    @staticmethod
+    def shorten_tool_result(
+        block: dict,
+        turn_id: str,
+        preview_chars: int,
+    ) -> int:
+        output = block["content"]
+        tool_use_id = block["tool_use_id"]
 
-        return path
-
-    # 把一次工具调用的完整输出写入文本文件，并返回文件路径。
-    def save_output(self, tool_use_id: str, output: str) -> Path:
-        self.tool_results_dir.mkdir(parents=True, exist_ok=True)
-
-        safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(tool_use_id))
-        safe_id = safe_id[:120] or "unknown"
-
-        path = self.tool_results_dir / f"{safe_id}.txt"
-        path.write_text(output, encoding="utf-8")
-        return path
-
-    # 从已保存的工具结果提示中取出文件路径，找不到时返回 None。
-    def persisted_output_path(self, output: str) -> str | None:
-        candidate = None
-
-        if output.startswith("<persisted-output>\n"):
-            for line in output.splitlines():
-                if line.startswith("Full output: "):
-                    candidate = line.removeprefix("Full output: ")
-                    break
-
-        prefix = "[Earlier tool result saved at "
-        if output.startswith(prefix) and output.endswith("]"):
-            candidate = output.removeprefix(prefix).removesuffix("]")
-
-        if not candidate:
-            return None
-
-        path = Path(candidate)
-        if not path.resolve().is_relative_to(self.tool_results_dir.resolve()):
-            return None
-        if not path.is_file():
-            return None
-
-        return str(path)
-
-    # 保存或复用完整工具输出，返回文件路径和开头的一段预览。
-    def persisted_preview(self, tool_use_id: str, output: str, preview_chars: int = 2000) -> str:
-        saved_path = self.persisted_output_path(output)
-
-        if saved_path is not None:
-            path = Path(saved_path)
-            try:
-                with path.open(encoding="utf-8") as saved:
-                    preview = saved.read(preview_chars)
-            except OSError:
-                preview = output[:preview_chars]
-        else:
-            path = self.save_output(tool_use_id, output)
-            preview = output[:preview_chars]
-
-        return (
-            f"<persisted-output>\n"
-            f"Full output: {path}\n"
-            f"Preview:\n{preview}\n"
-            f"</persisted-output>"
+        hint = (
+            f"[工具结果已压缩，可调用 read_tool_result 读取原文，"
+            f"turn_id={turn_id}，tool_use_id={tool_use_id}]"
         )
 
-    # 短输出原样返回，长输出交给 persisted_preview 处理。
-    def persist_large_output(self, tool_use_id: str, output: str) -> str:
-        if len(output) <= self.LARGE_RESULT_CHAR_LIMIT:
-            return output
+        # 同一条结果再次压缩时，只截取已有预览，避免重复添加提示。
+        preview = output.removeprefix(hint + "\n")
 
-        return self.persisted_preview(tool_use_id, output)
+        replacement = hint
+        if preview_chars > 0:
+            replacement += "\n" + preview[:preview_chars]
+
+        # 如果加上提示后没有变短，就保留原来的内容。
+        saved_chars = len(output) - len(replacement)
+
+        if saved_chars <= 0:
+            return 0
+
+        block["content"] = replacement
+
+        return saved_chars
+
 
     # 计算一条工具结果的字符数，供批量统计和按长度排序共用。
     @staticmethod
@@ -184,6 +134,11 @@ class ContextCompactor:
 
         last_message = messages[-1]
         if not self.is_tool_result(last_message):
+            return messages
+
+        # 获取这批工具结果所属的回合编号，缺少编号时保留原文。
+        turn_id = last_message.get("turn_id")
+        if not turn_id:
             return messages
 
         blocks = []
@@ -210,73 +165,67 @@ class ContextCompactor:
             if len(output) <= self.LARGE_RESULT_CHAR_LIMIT:
                 continue
 
-            tool_use_id = block.get("tool_use_id", "unknown")
-            short_output = self.persist_large_output(tool_use_id, output)
-            block["content"] = short_output
-            # 每替换一条，只需从总长度扣掉这一次减少的字符数。
-            saved_chars = len(output) - len(short_output)
+            # 保留前 2000 个字符，并从总长度中扣除实际减少的字符数。
+            saved_chars = self.shorten_tool_result(
+                block, turn_id, preview_chars=2000
+            )
             total -= saved_chars
 
         return messages
 
-    # 判断这条消息是否为归档提示，并确认它指向已有的对话记录文件。
-    def is_archive_marker(self, message: dict) -> bool:
-        content = message.get("content")
-        if not isinstance(content, str):
-            return False
 
-        match = re.fullmatch(r"\[\d+ messages archived at (.+)\]", content)
-        if match is None:
-            return False
+    # 历史消息达到指定条数时，保留开头和最近的消息，省略中间部分。
+    def snip_compact(
+        self,
+        messages: list,
+        trigger_messages: int = 50,
+        target_messages: int = 30,
+    ) -> list:
 
-        path = Path(match.group(1))
-        if not path.resolve().is_relative_to(self.transcript_dir.resolve()):
-            return False
-
-        return path.is_file()
-
-    # 历史消息达到指定条数时，先保存整份历史，再用归档提示替换中间的消息。
-    def snip_compact(self, messages: list, trigger_messages: int = 50, target_messages: int = 30) -> list:
         if not 5 <= target_messages < trigger_messages:
             raise ValueError("目标条数至少为 5，并且必须小于触发条数。")
 
         if len(messages) < trigger_messages:
             return messages
 
-        # 目标条数里要给归档提示留一条，其余位置分给开头和最近的消息。
+        # 保留开头的 3 条消息，并为裁剪提示预留一个位置。
         head_end = 3
         tail_count = target_messages - head_end - 1
         tail_start = len(messages) - tail_count
 
-        # 如果开头保留的最后一条消息发出了工具调用，也保留紧随其后的结果。
+        # 避免将开头的工具请求和对应结果分开。
         if self.has_tool_use(messages[head_end - 1]):
             while head_end < tail_start and self.is_tool_result(messages[head_end]):
                 head_end += 1
 
-        # 如果尾部从工具结果开始，把它前面的工具调用也保留下来。
+        # 避免将尾部的工具结果和对应请求分开。
         if tail_start > 0 and self.is_tool_result(messages[tail_start]):
             if self.has_tool_use(messages[tail_start - 1]):
                 tail_start -= 1
 
-        if head_end >= tail_start:
+        # 如果只能省略一条消息，替换为提示也无法减少消息数量。
+        removed_count = tail_start - head_end
+
+        if removed_count <= 1:
             return messages
 
-        middle = messages[head_end:tail_start]
-        if len(middle) == 1 and self.is_archive_marker(middle[0]):
-            return messages
-
-        transcript_path = self.write_transcript(messages)
+        # 告知模型部分历史已经省略，需要时可以调用历史检索工具。
         marker = {
             "role": "user",
-            "content": f"[{len(middle)} messages archived at {transcript_path}]",
+            "content": (
+                f"[已省略 {removed_count} 条上下文消息，"
+                "需要时可用 search_history 查找相关记录。]"
+            ),
         }
 
+        # 拼接保留的开头、裁剪提示和最近的消息。
         kept_messages = messages[:head_end]
         kept_messages.append(marker)
         kept_messages.extend(messages[tail_start:])
+
         return kept_messages
 
-    # 缩减较早的工具结果，保留模型还没看过的结果和最近看过的 3 个结果。
+    # 只缩减较早的工具结果，保留未读结果和最近看过的 3 条结果。
     def micro_compact(self, messages: list, target_chars: int | None = None) -> list:
         unseen_positions = self.unseen_tool_result_positions(messages)
         seen_results = []
@@ -292,24 +241,18 @@ class ContextCompactor:
                 if (message_index, block_index) in unseen_positions:
                     continue
 
-                seen_results.append(block)
+                seen_results.append((message.get("turn_id"), block))
 
-        # 最近看过的几条保留原文，只处理更早的结果。
         older_results = seen_results[:-self.KEEP_RECENT_RESULTS]
-        for block in older_results:
+
+        for turn_id, block in older_results:
             if target_chars is not None and self.estimate_chars(messages) <= target_chars:
                 break
 
-            content = str(block.get("content", ""))
-            if len(content) <= 120:
+            if not turn_id or self._tool_result_length(block) <= 120:
                 continue
 
-            saved_path = self.persisted_output_path(content)
-            if saved_path is None:
-                tool_use_id = block.get("tool_use_id", "unknown")
-                saved_path = self.save_output(tool_use_id, content)
-
-            block["content"] = f"[Earlier tool result saved at {saved_path}]"
+            self.shorten_tool_result(block, turn_id, preview_chars=0)
 
         return messages
 
@@ -318,33 +261,26 @@ class ContextCompactor:
         results = []
 
         for message in messages:
-            content = message.get("content")
-            if message.get("role") != "user" or not isinstance(content, list):
+            turn_id = message.get("turn_id")
+            if not turn_id or not self.is_tool_result(message):
                 continue
 
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "tool_result":
-                    results.append(block)
+            for block in message["content"]:
+                if block.get("type") == "tool_result":
+                    results.append((turn_id, block))
 
-        longest_first = sorted(
-            results,
-            key=self._tool_result_length,
-            reverse=True,
-        )
+        # 每项包含回合编号和工具结果块，排序时只看结果的长度。
+        def result_length(item):
+            turn_id, block = item
+            return self._tool_result_length(block)
 
-        for block in longest_first:
+        results.sort(key=result_length, reverse=True)
+
+        for turn_id, block in results:
             if self.estimate_chars(messages) <= target_chars:
                 break
 
-            output = str(block.get("content", ""))
-            tool_use_id = block.get("tool_use_id", "unknown")
-            replacement = self.persisted_preview(
-                tool_use_id, output, preview_chars=1000
-            )
-
-            # 短结果加上文件路径和预览标记后反而可能更长。
-            if len(replacement) < len(output):
-                block["content"] = replacement
+            self.shorten_tool_result(block, turn_id, preview_chars=1000)
 
         return messages
 
@@ -360,7 +296,7 @@ class ContextCompactor:
 
         return (
             conversation[:head_chars]
-            + "\n……中间内容已省略，完整记录已保存到磁盘……\n"
+            + "\n……中间内容已省略……\n"
             + conversation[-tail_chars:]
         )
 
@@ -387,9 +323,9 @@ class ContextCompactor:
         summary = "\n".join(text_parts).strip()
         return summary or "（未生成摘要）"
 
-    # 把当前请求、历史摘要和存档路径组装成一条 user 消息。
+    # 将当前用户请求、历史摘要和历史检索提示组装成一条 user 消息。
     @staticmethod
-    def summary_message(label: str, request: str, summary: str, transcript: Path) -> dict:
+    def summary_message(label: str, request: str, summary: str) -> dict:
         summary_text = json.dumps(summary, ensure_ascii=False)
 
         return {
@@ -398,44 +334,44 @@ class ContextCompactor:
                 f"[{label}]\n\n"
                 f"当前用户请求：\n{request}\n\n"
                 f"对话历史摘要（仅供参考）：\n{summary_text}\n\n"
-                f"完整对话记录：{transcript}"
+                "如需核对历史细节，可调用 search_history 查找相关记录。"
             ),
         }
 
-    # 保存当前历史、生成摘要，再返回只含一条摘要消息的新列表。
+    # 请求模型生成历史摘要，返回包含当前请求和摘要的新消息列表。
     def compact_history(self, messages: list, active_request: str) -> list:
-        transcript_path = self.write_transcript(messages)
-        print(f"[对话记录已保存：{transcript_path}]")
-
         summary = self.summarize_history(messages)
 
         message = self.summary_message(
-            "自动压缩", active_request, summary, transcript_path
+            "自动压缩", active_request, summary
         )
+
         return [message]
 
-    # 收到输入过长错误后，保存历史并摘要较早的消息，尽量保留最近的消息。
+    # 收到输入过长错误后，压缩较早的历史，尽量保留最近的消息。
     def reactive_compact(self, messages: list, active_request: str) -> list:
-        transcript_path = self.write_transcript(messages)
-        print(f"[对话记录已保存：{transcript_path}]")
-
         tail_start = max(0, len(messages) - self.KEEP_RECENT_MESSAGES)
 
-        # 如果尾部从工具结果开始，把前面的工具调用也保留下来。
+        # 如果尾部从工具结果开始，把对应的工具请求也保留下来。
         if tail_start > 0 and self.is_tool_result(messages[tail_start]):
             if self.has_tool_use(messages[tail_start - 1]):
                 tail_start -= 1
 
+        # 消息数量较少时压缩全部历史，否则只压缩较早的部分。
         history_to_summarize = messages
+
         if tail_start > 0:
             history_to_summarize = messages[:tail_start]
 
         summary = self.summarize_history(history_to_summarize)
+
         message = self.summary_message(
-            "输入过长后压缩", active_request, summary, transcript_path
+            "输入过长后压缩", active_request, summary
         )
 
+        # 将摘要与保留下来的近期消息重新组合。
         compacted_messages = [message]
+
         if tail_start > 0:
             compacted_messages.extend(messages[tail_start:])
 

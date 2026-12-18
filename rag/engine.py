@@ -26,6 +26,12 @@ CACHE_VERSION = 1
 _BUILD_LOCK = Lock()
 
 
+# 各检索引擎共用的向量模型，首次计算向量时加载。
+SHARED_EMBEDDING_MODEL = EmbeddingModel()
+
+# 各检索引擎共用的重排模型，首次执行重排时加载。
+SHARED_RERANKER = Reranker()
+
 # 创建一份空的索引清单，记录本次建库的配置，后续逐份填入文档信息。
 def _create_manifest(
     embedding_model_name: str,
@@ -373,3 +379,12 @@ class RetrievalEngine:
         )
 
         return deepcopy(results)
+
+
+# 使用共享模型创建检索引擎，每个引擎拥有独立的缓存目录和检索索引。
+def create_retrieval_engine(cache_dir: Path) -> RetrievalEngine:
+    return RetrievalEngine(
+        cache_dir=cache_dir,
+        embedding_model=SHARED_EMBEDDING_MODEL,
+        reranker=SHARED_RERANKER,
+    )

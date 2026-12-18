@@ -1,10 +1,7 @@
 from pathlib import Path  # 处理知识库目录和文件路径。
 
-from rag.embedding import EmbeddingModel  # 将文档片段和查询问题转换成向量。
-from rag.engine import RetrievalEngine  # 负责建库、更新索引和混合检索。
 from rag.loader import load_document  # 读取单个文件并转换成文档实例。
 from rag.models import Document, RetrievalResult  # 表示原始文档和检索结果。
-from rag.reranker import Reranker  # 根据问题与片段的相关性重新排序。
 
 from dataclasses import dataclass, field  # 定义证据判断结果，并为列表提供独立的默认值。
 
@@ -19,18 +16,16 @@ from agent_core import (
 
 from hashlib import file_digest  # 分批读取文件并计算文件内容的哈希值。
 
+from rag.engine import create_retrieval_engine  # 使用共享模型创建独立的检索引擎。
+
 # 存放知识库原始文档。
 KNOWLEDGE_DIR = Path.cwd() / "knowledge"
 
 # 存放知识库的片段、向量矩阵和索引清单。
 KNOWLEDGE_CACHE_DIR = Path.cwd() / ".rag_cache" / "knowledge"
 
-# 知识库共用的检索引擎，创建时只保存配置，模型按需加载。
-KNOWLEDGE_ENGINE = RetrievalEngine(
-    cache_dir=KNOWLEDGE_CACHE_DIR,
-    embedding_model=EmbeddingModel(),
-    reranker=Reranker(),
-)
+# 创建知识库检索引擎，与历史记忆库共享向量模型和重排模型。
+KNOWLEDGE_ENGINE = create_retrieval_engine(KNOWLEDGE_CACHE_DIR)
 
 
 # 一次知识库查询最多检索三轮，包括首次检索。

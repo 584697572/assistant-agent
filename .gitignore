@@ -9,3 +9,12 @@ __pycache__/
 .scheduled_tasks.json.*.tmp
 /.mailboxes/
 /.worktrees/
+
+# 原始历史对话记录
+/history/
+
+# RAG 索引和向量缓存
+/.rag_cache/
+
+# 上下文恢复快照
+/.context.json
